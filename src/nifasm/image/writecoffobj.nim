@@ -53,7 +53,7 @@
 ## either kind of library depending on the crt build. A direct call reaches both:
 ## an import library provides a `jmp [__imp_<name>]` thunk for every function.
 
-import std / [tables, syncio, algorithm]
+import std / [assertions, tables, syncio, algorithm]
 import "../core" / [context, sem, relocs, buffers]
 import pe, writecommon
 
