@@ -200,7 +200,8 @@ proc pass2Proc*(n: var Cursor; ctx: var GenContext) =
                       elif isA64Proc: 0
                       elif ctx.target.win64Abi: 16 + WinShadowSpace
                       else: 16
-    for param in sym.typ.params:
+    for i in 0 ..< sym.typ.params.len:
+      let param = sym.typ.params[i]
       if param.typ.isOnStack:
         # param.typ is already StackOffT
         ctx.scope.define(Symbol(name: param.name, kind: skParam, typ: param.typ, offset: paramOffset))
@@ -274,10 +275,12 @@ proc pass2Proc*(n: var Cursor; ctx: var GenContext) =
         skip n
 
   # Check that all declared cfvars were used exactly once
-  for cfvarName, cfvarSym in ctx.scope.syms:
+  var syms = move ctx.scope.syms   # iterated as a local: it is reached through a `ref`
+  for cfvarName, cfvarSym in syms:
     if cfvarSym.kind == skCfvar:
       if not cfvarSym.used:
         quit "[Error] Control flow variable '" & ctx.nameOf(cfvarName) & "' declared but never used in proc " & ctx.procName
+  ctx.scope.syms = move syms
 
   # Patch ssize. On x86 the placeholder is a raw imm32 in the instruction; on
   # AArch64 the immediate is a bit-field of a 32-bit instruction, so the patch
