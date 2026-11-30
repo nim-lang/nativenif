@@ -44,7 +44,7 @@ include compat2   # getOrQuit on host Nim
 
 proc genInst(n: var Cursor; ctx: var GenContext)
 
-proc collectLabels(n: var Cursor; ctx: var GenContext; scope: Scope) =
+proc collectLabels(n: var Cursor; ctx: var GenContext; scope: sink Scope) =
   ## Pre-scan a cursor subtree and create placeholder symbols for labels.
   if n.kind == TagLit:
     if n.tag == LabTagId:
@@ -64,7 +64,7 @@ proc collectLabels(n: var Cursor; ctx: var GenContext; scope: Scope) =
   else:
     inc n
 
-proc scanStackArgArea(n: var Cursor; ctx: var GenContext; scope: Scope; acc: var int;
+proc scanStackArgArea(n: var Cursor; ctx: var GenContext; scope: sink Scope; acc: var int;
                      locals: var Table[SymId, Type]) =
   ## Pre-scan a proc body for the largest outgoing stack-argument area any `(prepare …)`
   ## needs (AArch64 fixed-frame model). The result seeds the slot allocator so the area is
