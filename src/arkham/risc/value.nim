@@ -3162,7 +3162,7 @@ proc emitMemInstr*(g: var CodeGen; c: Cursor; op: IntrinsicOp; dest: var Locatio
     let (ok, v) = g.tryConstFold(countArg)
     assert ok, "arkham risc: a block-memory row's constant count did not fold"
     n = int(v)
-  let scalar = slot.kind in {AInt, AUInt, AFloat} and slot.size in {1, 2, 4, 8} and
+  let scalar = slot.kind in {AInt, AUInt, AFloat} and slot.size in [1, 2, 4, 8] and
                slot.size <= wordSize()
   if op != CmpMemOp: dest = Location(kind: Undef)
   if n == 0 and op != CmpMemOp: return
