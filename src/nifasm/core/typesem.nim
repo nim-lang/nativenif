@@ -138,9 +138,9 @@ proc computeStackArgSize*(t: Type): int =
   ## AArch64; harmless for x86-64 where the SysV ABI also wants 16-alignment).
   assert t.kind == ProcT
   result = 0
-  for param in t.params:
-    if param.typ.isOnStack:
-      result += stackslots.alignedSize(param.typ)
+  for i in 0 ..< t.params.len:
+    if t.params[i].typ.isOnStack:
+      result += stackslots.alignedSize(t.params[i].typ)
   result = (result + 15) and not 15
 
 proc atTypeStart*(n: Cursor): bool =
@@ -202,7 +202,8 @@ proc parseObjectBody*(n: var Cursor; scope: Scope; ctx: var GenContext): Type =
       var u = fc
       let ut = parseUnionBody(u, scope, ctx)
       offset = alignTo(offset, (if packed: 1 else: ut.align))
-      for (fn, ft, foff) in ut.fields:
+      for i in 0 ..< ut.fields.len:
+        let (fn, ft, foff) = ut.fields[i]
         flds.add (fn, ft, offset + foff)
       let ua = if packed: 1 else: ut.align
       if ua > maxAlign: maxAlign = ua
@@ -635,7 +636,7 @@ proc parseUnionBody*(n: var Cursor; scope: Scope; ctx: var GenContext): Type =
       elif atTag(c, ObjectTagId):              # a variant branch: sequential fields
         var b = c
         let bt = parseObjectBody(b, scope, ctx)  # 0-based branch field offsets + size
-        for f in bt.fields: flds.add f
+        for i in 0 ..< bt.fields.len: flds.add bt.fields[i]
         if bt.size > maxSize: maxSize = bt.size
         if bt.align > maxAlign: maxAlign = bt.align
         skip c
