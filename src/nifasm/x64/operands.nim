@@ -199,7 +199,7 @@ proc parseOperand*(n: var Cursor; ctx: var GenContext): Operand =
         var elemType = default(Type)
         var baseReg = default(x86.Register)
         var baseDisp: int32 = 0
-        var baseIndex: x86.Register
+        var baseIndex = default(x86.Register)
         var baseScale: int = 0
         var baseHasIndex = false
         var baseIdxScratch = false

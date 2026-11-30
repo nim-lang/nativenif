@@ -262,7 +262,7 @@ proc setupWinCrtMain(ctx: var GenContext) =
   let afterRdi = ctx.buf.data.len - start
   x86.emitSubImm(ctx.buf.data, x86.RSP, Alloc)
   let afterAlloc = ctx.buf.data.len - start
-  var afterXmm: array[10, int]
+  var afterXmm = default(array[10, int])
   for i in 0 ..< 10:
     x86.emitMovdquStore(ctx.buf.data,
                         x86.MemoryOperand(base: x86.RSP, displacement: int32(16 * i)),
