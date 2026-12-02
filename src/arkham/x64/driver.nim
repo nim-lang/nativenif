@@ -135,8 +135,7 @@ proc genProc(g: var CodeGen; info: ProcInfo) =
       skip pc                                      # pragmas
       if pc.stmtKind == StmtsS: g.recordSymTypes(pc)
       while pc.hasMore: skip pc                    # drain (body + any trailing)
-  when defined(lengCheck) or defined(lengCensus):
-    checkOperandTypes(g.typeCtx, info.decl)        # see `lengcheck`
+  checkOperandTypes(g.typeCtx, info.decl)        # Leng has no implicit conversions
   # The pre-pass allocates HOMES only (decl walk); every expression decision is
   # made inline by the fused emitters at the point of emission. The x64 stride
   # scratch comes from emit-time staging (takeLvalStride).

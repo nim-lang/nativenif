@@ -1,5 +1,5 @@
 #
-#           Arkham — Leng operand-type census
+#           Arkham — Leng operand-type check
 #        (c) Copyright 2026 Andreas Rumpf
 #
 #    See the file "license.txt", included in this distribution.
@@ -18,24 +18,28 @@
 ## side). Literals take their context's type and are never judged; neither are a
 ## shift amount nor an index, whose width C and Leng leave free.
 ##
-## INERT for now: it runs only under `-d:lengCheck` (reject) or `-d:lengCensus`
-## (report). The producer side is clean — a self-hosting build and the native
-## suite pass under `-d:lengCheck` — but 201 of arkham's own 530 hand-written
-## `tests/**/*.c.nif` fixtures are not, mostly `(call exit.0 x)` with an `i64`
-## `x`; flipping it on waits for those.
-##
 ## `-d:lengCensus` reports every violation on stderr and goes on instead of
-## stopping at the first, which is how the producer side was measured: 820 sites
-## in a self-hosting build, all from three spots in nimony's hexer (set
+## stopping at the first. Each line names the proc, the operand's PATH (child
+## indices from the proc node down) and the type it should be converted to, which
+## is what a mechanical fix-up needs. That is how the producer side was measured:
+## 820 sites in a self-hosting build, all from three spots in nimony's hexer (set
 ## `incl`/`in`, index checks, the synthesized `main`'s return).
 
 import std / [syncio, assertions]
 import nifcore, nifcdecl
+when defined(lengCensus):
+  import nifcoreparse
 import asmslots, programs, typenav, typeutil, diag
+
+type
+  Checker = object
+    tc: TypeCtx
+    procName: string           ## for a node that carries no line info
+    path: seq[int]             ## child indices from the proc node to the current node
 
 proc scalarDesc(p: var Program; t: Cursor): string =
   ## `i32`, `u8`, `c8`, `bool`, `f64`… for a scalar type; "" for anything else
-  ## (pointers, aggregates, proc types), which this census does not judge.
+  ## (pointers, aggregates, proc types), which this check does not judge.
   if cursorIsNil(t): return ""
   let r = resolveType(p, t)
   if isPtrType(r): return ""
@@ -61,35 +65,40 @@ proc isLiteral(c: Cursor): bool =
     else: false
   else: false
 
-type
-  Checker = object
-    tc: TypeCtx
-    procName: string           ## for a node that carries no line info
-
-proc report(k: Checker; at: Cursor; what, want, got: string) =
+proc report(k: Checker; at: Cursor; idx: int; wantType: Cursor; what, want, got: string) =
   when defined(lengCensus):
+    var p = ""
+    for i in k.path:
+      p.add $i
+      p.add '.'
+    p.add $idx
     stderr.writeLine "LENGCENSUS " & what & " want=" & want & " got=" & got &
-                     " at=" & lengInfo(at) & " proc=" & k.procName
+                     " at=" & lengInfo(at) & " proc=" & k.procName & " path=" & p &
+                     " type=" & toString(wantType, includeLineInfo = false)
   else:
     lengError at, "ill-typed Leng: `" & what & "` wants a `" & want &
               "` operand, got a `" & got & "`. Leng has no implicit integer " &
               "conversion; the producer must state it with `(conv …)` or `(cast …)`.",
               "in proc `" & userName(k.procName) & "`"
 
-proc checkOperand(k: Checker; what: string; want: string; opnd: Cursor) =
+proc checkOperand(k: Checker; what: string; wantType: Cursor; opnd: Cursor; idx: int) =
+  ## `opnd` is child `idx` of the node at `k.path`.
   let tc = k.tc
-  if want.len == 0 or isLiteral(opnd): return
+  if isLiteral(opnd): return
+  let want = scalarDesc(tc.prog[], wantType)
+  if want.len == 0: return
   let got = scalarDesc(tc.prog[], tc.getType(opnd))
   if got.len > 0 and got != want:
-    report(k, opnd, what, want, got)
+    report(k, opnd, idx, wantType, what, want, got)
 
-proc checkPair(k: Checker; what: string; a, b: Cursor) =
+proc checkPair(k: Checker; what: string; a, b: Cursor; idxB: int) =
   let tc = k.tc
   if isLiteral(a) or isLiteral(b): return
-  let da = scalarDesc(tc.prog[], tc.getType(a))
+  let ta = tc.getType(a)
+  let da = scalarDesc(tc.prog[], ta)
   let db = scalarDesc(tc.prog[], tc.getType(b))
   if da.len > 0 and db.len > 0 and da != db:
-    report(k, a, what, da, db)
+    report(k, b, idxB, ta, what, da, db)
 
 proc calleeProctype(tc: TypeCtx; target: Cursor): Cursor =
   result = resolveType(tc.prog[], tc.getType(target))
@@ -103,6 +112,7 @@ proc checkCall(k: Checker; c: Cursor) =
   t.into:
     let pt = calleeProctype(tc, t)
     skip t
+    var idx = 1
     if pt.kind != TagLit or pt.typeKind != ProctypeT:
       while t.hasMore: skip t
     else:
@@ -121,22 +131,23 @@ proc checkCall(k: Checker; c: Cursor) =
                 while pc.hasMore: skip pc
               if ptype.kind == TagLit and ptype.typeKind == VarargsT:
                 break
-              checkOperand(k, "arg", scalarDesc(tc.prog[], ptype), t)
+              checkOperand(k, "arg", ptype, t, idx)
               skip ps
               skip t
+              inc idx
             while ps.hasMore: skip ps
         while q.hasMore: skip q
       while t.hasMore: skip t
 
-proc walk(k: Checker; c: Cursor; retType: Cursor) =
-  let tc = k.tc
+proc walk(k: var Checker; c: Cursor; retType: Cursor) =
   if c.kind != TagLit: return
+  let tc = k.tc
   case c.stmtKind
   of AsgnS:
     var t = c
     t.into:
       let lhs = t; skip t
-      checkOperand(k, "asgn", scalarDesc(tc.prog[], tc.getType(lhs)), t)
+      checkOperand(k, "asgn", tc.getType(lhs), t, 1)
       while t.hasMore: skip t
   of VarS:
     var t = c
@@ -144,14 +155,14 @@ proc walk(k: Checker; c: Cursor; retType: Cursor) =
       inc t; skip t                            # :name, pragmas
       let typ = t; skip t
       if t.hasMore and t.kind != DotToken and typ.kind != DotToken:
-        checkOperand(k, "var", scalarDesc(tc.prog[], typ), t)
+        checkOperand(k, "var", typ, t, 3)
       while t.hasMore: skip t
   of RetS:
     var t = c
     t.into:
       if t.hasMore and t.kind != DotToken and not cursorIsNil(retType) and
           retType.kind != DotToken:
-        checkOperand(k, "ret", scalarDesc(tc.prog[], retType), t)
+        checkOperand(k, "ret", retType, t, 0)
       while t.hasMore: skip t
   of ProcS, TypeS: return
   else: discard
@@ -159,43 +170,51 @@ proc walk(k: Checker; c: Cursor; retType: Cursor) =
   of AddC, SubC, MulC, DivC, ModC, BitandC, BitorC, BitxorC:
     var t = c
     t.into:
-      let want = scalarDesc(tc.prog[], t); skip t
+      let want = t; skip t
       let what = $c.exprKind
-      checkOperand(k, what, want, t); skip t
-      checkOperand(k, what, want, t)
+      checkOperand(k, what, want, t, 1); skip t
+      checkOperand(k, what, want, t, 2)
       while t.hasMore: skip t
   of ShlC, ShrC, NegC, BitnotC:
     var t = c
     t.into:
-      let want = scalarDesc(tc.prog[], t); skip t
-      checkOperand(k, $c.exprKind, want, t)  # the shift amount is not judged
+      let want = t; skip t
+      checkOperand(k, $c.exprKind, want, t, 1)  # the shift amount is not judged
       while t.hasMore: skip t
   of EqC, NeqC, LtC, LeC:
     var t = c
     t.into:
       let a = t; skip t
-      checkPair(k, $c.exprKind, a, t)
+      checkPair(k, $c.exprKind, a, t, 1)
       while t.hasMore: skip t
   of CallC:
     checkCall(k, c)
   else: discard
   var t = c
+  var i = 0
   t.into:
     while t.hasMore:
+      k.path.add i
       walk(k, t, retType)
+      discard k.path.pop()
       skip t
+      inc i
 
 proc checkOperandTypes*(tc: TypeCtx; decl: Cursor) =
   ## Reject (or, under `-d:lengCensus`, report) every operand-type mismatch in the
   ## body of `(proc …)` `decl`. Needs `symType` filled for the proc's locals.
   var c = decl
-  var k = Checker(tc: tc)
+  var k = Checker(tc: tc, path: @[])
   c.into:
     k.procName = symString(tc.prog[].pool, c.symId)
     inc c                                      # name
     skip c                                     # params
     let retType = c; skip c
     skip c                                     # pragmas
+    var i = 4
     while c.hasMore:
+      k.path.add i
       walk(k, c, retType)
+      discard k.path.pop()
       skip c
+      inc i

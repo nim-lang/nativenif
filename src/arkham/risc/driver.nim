@@ -98,8 +98,7 @@ proc genProc(g: var CodeGen; info: ProcInfo) =
       skip pc; skip pc; skip pc
       if pc.stmtKind == StmtsS: g.recordSymTypes(pc)
       while pc.hasMore: skip pc
-  when defined(lengCheck) or defined(lengCensus):
-    checkOperandTypes(g.typeCtx, info.decl)          # see `lengcheck`
+  checkOperandTypes(g.typeCtx, info.decl)          # Leng has no implicit conversions
   # The pre-pass allocates HOMES only (decl walk); every expression decision is
   # made inline by the fused emitters at the point of emission. The `(at base
   # idx scratch)` stride scratch is a pick-time reservation inside the fused
