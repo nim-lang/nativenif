@@ -165,6 +165,17 @@ proc walk(k: var Checker; c: Cursor; retType: Cursor) =
         checkOperand(k, "ret", retType, t, 0)
       while t.hasMore: skip t
   of ProcS, TypeS: return
+  of IteS:
+    # `(ite (defined "a" …) T E)`: only the arm the platform facts pick is code
+    # (`platformArm`); the other may name what does not exist on this target, so
+    # it is not typed — the same rule codegen and the analyser follow.
+    var arm = default(Cursor)
+    if platformArm(c, tc.prog[].facts, arm):
+      let armIdx = if platformTestHolds(sub(c), tc.prog[].facts): 1 else: 2
+      k.path.add armIdx
+      walk(k, arm, retType)
+      discard k.path.pop()
+      return
   else: discard
   case c.exprKind
   of AddC, SubC, MulC, DivC, ModC, BitandC, BitorC, BitxorC:
