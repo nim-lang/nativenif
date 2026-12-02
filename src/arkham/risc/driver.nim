@@ -26,6 +26,7 @@ import "../core" / [asmslots, machinedesc, analyser, planner, programs, asmbuf,
                     regbind, 
                     layout, stress]
 import machine_a64 as machine
+import "../core" / lengcheck
 from machine_cortexm import nil
 from machine_rv32 import nil
 import emit, value, frame, stmt, asmproc
@@ -97,6 +98,8 @@ proc genProc(g: var CodeGen; info: ProcInfo) =
       skip pc; skip pc; skip pc
       if pc.stmtKind == StmtsS: g.recordSymTypes(pc)
       while pc.hasMore: skip pc
+  when defined(lengCheck) or defined(lengCensus):
+    checkOperandTypes(g.typeCtx, info.decl)          # see `lengcheck`
   # The pre-pass allocates HOMES only (decl walk); every expression decision is
   # made inline by the fused emitters at the point of emission. The `(at base
   # idx scratch)` stride scratch is a pick-time reservation inside the fused

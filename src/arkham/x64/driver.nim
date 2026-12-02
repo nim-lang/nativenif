@@ -22,6 +22,7 @@ import "../core" / [asmslots, machinedesc, analyser, planner, programs, asmbuf,
                     regbind]
 import machine as machine_x64
 import emit, value, frame, stmt, asmproc
+import "../core" / lengcheck
 import asmproc
 
 let nrvoDisabled = existsEnv("ARKHAM_NO_NRVO")
@@ -134,6 +135,8 @@ proc genProc(g: var CodeGen; info: ProcInfo) =
       skip pc                                      # pragmas
       if pc.stmtKind == StmtsS: g.recordSymTypes(pc)
       while pc.hasMore: skip pc                    # drain (body + any trailing)
+  when defined(lengCheck) or defined(lengCensus):
+    checkOperandTypes(g.typeCtx, info.decl)        # see `lengcheck`
   # The pre-pass allocates HOMES only (decl walk); every expression decision is
   # made inline by the fused emitters at the point of emission. The x64 stride
   # scratch comes from emit-time staging (takeLvalStride).
