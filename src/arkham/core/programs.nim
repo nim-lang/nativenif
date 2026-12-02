@@ -116,6 +116,8 @@ type
     sysNrA64*: int           ## AArch64 number (`-1` if none on that arch)
 
   Program* = object
+    strictLeng*: bool                       ## `arkham --strict`: reject implicit integer
+                                            ## conversions in the input (`lengcheck`)
     facts*: seq[string]                     ## platform facts (`--os`/`--cpu`/`--plat`):
                                             ## an `(ite (defined "a" ...) T E)` is only
                                             ## its taken arm (`nifcdecl.platformArm`)

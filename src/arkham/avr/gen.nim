@@ -1453,7 +1453,8 @@ proc genProcAvr*(g: var CodeGen; info: ProcInfo) =
       skip pc                             # pragmas
       if pc.stmtKind == StmtsS: g.recordSymTypes(pc)
       while pc.hasMore: skip pc
-  checkOperandTypes(g.typeCtx, info.decl)  # Leng has no implicit conversions
+  if g.prog.strictLeng:                         # `--strict`, see `lengcheck`
+    checkOperandTypes(g.typeCtx, info.decl)
   g.curProcName = g.spelling(info.asmName)
   g.isEntryProc = info.isEntry
   g.rb.resetProc()

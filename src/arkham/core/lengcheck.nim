@@ -12,6 +12,11 @@
 ## C applies its usual arithmetic conversions to it; arkham gives it whatever its
 ## register happens to hold.
 ##
+## Opt-in: `arkham --strict` (`Program.strictLeng`). nifasm's own type checker
+## (`nifasm/core/typecheck.nim`) cannot enforce this: it is deliberately lax about
+## mixed integer widths because arkham elides widening `conv`s into zero
+## instructions, so a well-typed and an ill-typed node reach it as the same asm.
+##
 ## This module enforces that rule: it walks a proc body after `symType` has been
 ## filled and rejects every operand whose scalar type differs from the type the node
 ## states (or, for a comparison / assignment / argument / return, from the other
