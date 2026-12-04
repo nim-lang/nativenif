@@ -84,9 +84,16 @@ proc setInterrupt(g: var CodeGen; info: ProcInfo) =
   if ec < 0:
     lengError info.decl, "`" & info.irqName & "` is not an x86-64 interrupt. " &
               "Expected an exception mnemonic (DE, DB, NMI, BP, OF, BR, UD, NM, DF, " &
-              "TS, NP, SS, GP, PF, MF, AC, MC, XM, VE, CP, HV, VC, SX) or \"irq\"",
+              "TS, NP, SS, GP, PF, MF, AC, MC, XM, VE, CP, HV, VC, SX), \"irq\" or \"syscall\"",
               lengInfo(info.decl)
   g.irqErrorCode = ec == 1
+  if info.irqName == "syscall" and not (info.isAsm and info.isNaked):
+    # The CPU arrives with the USER's rsp and no frame of its own: a prologue
+    # would push onto user memory, and `iretq` would pop a frame never pushed.
+    lengError info.decl, "a `{.interrupt: \"syscall\".}` entry must be " &
+              "`{.assembler, naked.}`: the CPU pushes no frame and keeps the " &
+              "caller's stack, so the body switches stacks and returns itself",
+              lengInfo(info.decl)
   if info.isAsm and not info.isNaked:
     # An `.assembler` body has no frame of ours to put the saves in — it owns
     # every register it names, and the handler must therefore own all of them:
