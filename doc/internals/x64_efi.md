@@ -87,7 +87,10 @@ to the body; a #PF handler reads the faulting address from cr2.
 
 A naked handler is never called, so the rule that keeps a naked proc off the
 callee-saved registers does not apply to it: it may name rbx, rbp and r12–r15
-to save and restore them.
+to save and restore them. Nor does it apply to a `{.noreturn.}` naked proc: it
+is called, but no caller ever sees those registers again. A kernel's way back
+to user mode is one, loading every register from a saved frame before
+`iretq` (`nifos/kernel/user.nim`, `resumeRaw`).
 
 `syscall` names the `syscall` instruction's entry, the address a kernel puts in
 IA32_LSTAR. The CPU pushes nothing and keeps the user's rsp, so it can only be

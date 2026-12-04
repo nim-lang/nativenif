@@ -1067,8 +1067,11 @@ proc genAsmProc*(g: var CodeGen; info: ProcInfo) =
     # An interrupt handler is never CALLED: it has no caller whose callee-saved
     # registers it could return destroyed, and its body saves and restores what
     # it uses before the `iretq` it ends in — including the callee-saved ones,
-    # which it must be able to name to push them.
-    if g.plan.usedCallee != {} and not g.isInterrupt:
+    # which it must be able to name to push them. A `{.noreturn.}` proc is
+    # called but never returns, so no caller ever sees those registers again
+    # either: a kernel's way back to user mode loads every one of them.
+    if g.plan.usedCallee != {} and not g.isInterrupt and
+        not declIsNoReturn(info.decl):
       var names = ""
       for r in g.md.intCalleeSaved:
         if r in g.plan.usedCallee:

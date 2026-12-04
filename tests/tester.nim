@@ -134,7 +134,7 @@ const arkhamA64Unsupported: seq[string] = @[
   # mode's premise ("no fallbacks", doc/intrinsics.md §8), not a gap. The AArch64
   # version is the different `when` branch the user writes, and it exists:
   # `assembler_a64`, with `x0`/`x9`/`x19` in it.
-  "assembler_x64", "assembler_calls_x64",
+  "assembler_x64", "assembler_calls_x64", "naked_noreturn_x64",
   # `{.naked.}` — the same story as `assembler_x64` (it may only accompany it),
   # plus the `TraceTable` row, whose `targets` is x86-64 alone until the AArch64
   # stack walk exists. The table itself IS emitted on every target; what is
@@ -665,7 +665,7 @@ const webUnsupported: seq[string] = @[
   #    The web targets have no flags, no register ties and no named machine
   #    instructions, so these cannot lower — and the back end says so by name
   #    rather than emitting something plausible.
-  "a64_vec_instr", "assembler_a64", "assembler_x64", "assembler_calls_x64", "atomic2",
+  "a64_vec_instr", "assembler_a64", "assembler_x64", "assembler_calls_x64", "naked_noreturn_x64", "atomic2",
   "err_flag_outside_asm", "err_flag_value", "err_inout_dest", "err_inout_value",
   "err_naked_alone", "err_naked_callee", "err_naked_stack", "err_nonflag_cond",
   "err_unannotated_local", "err_wrong_param_reg",
@@ -2665,7 +2665,7 @@ const cortexMUnsupported: seq[string] = @[
   # An `{.assembler.}` proc whose register pins name x86-64 registers. Refused on
   # AArch64 too, and for the same reason: there is no target-neutral reading of
   # `{.register: "rax".}`.
-  "assembler_x64", "assembler_calls_x64",
+  "assembler_x64", "assembler_calls_x64", "naked_noreturn_x64",
 
   # The AArch64 `.assembler` fixture, for the same reason in the other
   # direction: its pins are `x0`/`x9`/`x19`, which this target does not have.
@@ -2908,7 +2908,7 @@ when defined(linux) and defined(amd64):
 # has to keep emitting and assembling. A stem in the known list is x86-64-pinned;
 # anything else failing is new breakage.
 const arkhamDarwinAssembleKnown: seq[string] = @[
-  "assembler_x64", "assembler_calls_x64", "intrinsics_x64", "naked_stacktrace_x64",   # x86-64-pinned
+  "assembler_x64", "assembler_calls_x64", "naked_noreturn_x64", "intrinsics_x64", "naked_stacktrace_x64",   # x86-64-pinned
   # This pass consults only its own list — it is the one that does not honour
   # `arkhamA64Unsupported`, and the two stems quarantined there for a MISSING
   # CONSTRUCT (not a Darwin gap) have to be named here too or they read as new
