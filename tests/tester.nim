@@ -442,6 +442,48 @@ proc arkhamWinStdcallTests() =
          " (want 3 = fn-pointer call | OS thread callback)"
   echo "1 / 1 arkham win64 stdcall-callback tests successful"
 
+proc arkhamNifosTests() =
+  ## The `nifos_x64` target (a ring-3 program of the nifos kernel). Its output
+  ## cannot run here — its kernel calls are nifos's, not Linux's — so check the
+  ## image instead: loaded at 1 TiB (nifos keeps the low 512 GiB for itself),
+  ## entered through a stub that sets FS by kernel call 12, calls `main` and
+  ## exits by kernel call 11 with its result; and an `importc` is refused,
+  ## there being no libc to bind it to.
+  let arkham = ("bin" / "arkham").addFileExt(ExeExt)
+  let nifasm = ("bin" / "nifasm").addFileExt(ExeExt)
+  let workDir = "tests" / "arkham" / "nimcache"
+  createDir workDir
+  let src = "tests" / "arkham" / "nifos" / "nifos_entry.c.nif"
+  let asmNif = workDir / "nifos_entry.asm.nif"
+  let exe = workDir / "nifos_entry.out"
+  exec quoteShell(arkham) & " -a:nifos_x64 -o:" & quoteShell(asmNif) & " " & quoteShell(src)
+  exec quoteShell(nifasm) & " -o:" & quoteShell(exe) & " " & quoteShell(asmNif)
+  let img = readFile(exe)
+  proc u64at(off: int): uint64 =
+    for i in countdown(7, 0): result = (result shl 8) or uint64(ord(img[off + i]))
+  proc u32at(off: int): uint32 =
+    for i in countdown(3, 0): result = (result shl 8) or uint32(ord(img[off + i]))
+  const Base = 0x0000_0100_0000_0000'u64
+  let entry = u64at(24)
+  let phoff = int(u64at(32))
+  if u32at(phoff) != 1'u32 or u64at(phoff + 16) != Base:
+    quit "FAILURE arkham nifos: the first PT_LOAD is not at " & toHex(Base)
+  if entry < Base or entry - Base >= uint64(img.len):
+    quit "FAILURE arkham nifos: entry " & toHex(entry) & " is not in the image"
+  let stub = img[int(entry - Base) ..< min(img.len, int(entry - Base) + 96)]
+  proc call(nr: int): string =
+    "\x48\xB8" & char(nr) & repeat('\0', 7) & "\x0F\x05"   # mov rax, nr; syscall
+  if not stub.contains(call(12)):
+    quit "FAILURE arkham nifos: the entry stub does not set FS (kernel call 12)"
+  if not stub.contains("\x48\x63\xF8" & call(11) & "\x0F\x0B"):
+    quit "FAILURE arkham nifos: the entry stub does not exit with main's result"
+  let (eo, ec) = execCmdEx(quoteShell(arkham) & " -a:nifos_x64 -o:" &
+    quoteShell(workDir / "err_nifos_importc.asm.nif") & " " &
+    quoteShell("tests" / "arkham" / "nifos" / "err_nifos_importc.c.nif"))
+  if ec == 0 or not eo.contains("a nifos program has nothing to bind it to"):
+    quit "FAILURE arkham nifos: an importc was not refused\n" & eo
+  echo "2 / 2 arkham nifos tests successful"
+
 proc arkhamWinTlsTests() =
   ## `{.threadvar.}` on win_x64. It used to be collected as an ORDINARY GLOBAL —
   ## written down as a deliberate choice, on the premise that "the PE image is
@@ -2895,6 +2937,9 @@ when defined(linux):
   arkhamWinAbiTests()
 when defined(linux) or defined(windows):
   arkhamWinCrtTests()
+
+# Checks the image only (it cannot run here), so on every host.
+arkhamNifosTests()
 
 # Additionally exercise the AArch64 backend on an x86-64 Linux host by emitting the
 # `linux_arm64` ELF variant and running it under qemu-aarch64 (no-op if qemu is

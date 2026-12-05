@@ -161,6 +161,10 @@ type
                                             ## Windows: nifasm's `main` stub adapts the crt's
                                             ## Win64 call, and an `importc` without `dynlib`
                                             ## is legal, bound by the linker
+    nifos*: bool                           ## a nifos program (ring 3 of the nifos kernel):
+                                            ## SysV throughout, no libc, no raw Linux
+                                            ## syscalls; nifasm's stub calls `main`, sets
+                                            ## FS and exits through kernel calls
     efi*: bool                             ## UEFI application (bare-metal x86-64): SysV
                                             ## inside, like every arkham image, with Win64
                                             ## at the firmware boundary in both directions
@@ -784,13 +788,13 @@ proc rawSyscalls*(p: Program): bool {.inline.} =
   ## Whether a libc name the syscall table knows is lowered to a raw kernel trap:
   ## only on a Linux target that links no libc. Darwin and Windows have no stable
   ## syscall ABI, and a program linked with libc (`crtEntry`) calls libc's wrapper.
-  not p.darwin and not p.windows and not p.crtEntry and not p.efi
+  not p.darwin and not p.windows and not p.crtEntry and not p.efi and not p.nifos
 
 proc entryReturns*(p: Program): bool {.inline.} =
   ## Whether the entry proc is CALLED and returns its exit status (Windows' thread
   ## thunk, crt's `_start`), rather than being jumped to by the kernel and ending in
   ## an `exit_group` trap (a freestanding Linux image).
-  p.windows or p.crtEntry or p.efi
+  p.windows or p.crtEntry or p.efi or p.nifos
 
 proc extprocAsmName*(cname, module: string): string =
   ## The asm symbol for the extern declaration of the C function `cname`:
@@ -860,6 +864,7 @@ proc missingImportLib(p: Program; importcN, dllN: string): string =
   ## Nim decl → `(dynlib …)` in Leng). Linked with the crt it need not: the system
   ## linker binds it (libc through the crt's import libraries, or a foreign object).
   if p.efi: "efi:" & importcN    # nothing at all binds an extern in a UEFI image
+  elif p.nifos: "nifos:" & importcN  # nor in a nifos program
   elif p.windows and dllN.len == 0 and not p.crtEntry: importcN
   else: ""
 
@@ -872,6 +877,10 @@ proc checkImportLib*(tgt: CallTarget) =
       "procedure, and a UEFI application has nothing to bind it to — no libc, no " &
       "syscalls, no import table. Implement it in Nimony, or reach the firmware " &
       "through the SystemTable (`EfiArgs`)"
+  if tgt.missingImportLib.len > 6 and tgt.missingImportLib.substr(0, 5) == "nifos:":
+    quit "arkham: `" & tgt.missingImportLib.substr(6) & "` is an `importc` " &
+      "procedure, and a nifos program has nothing to bind it to — no libc and no " &
+      "dynamic linker. Implement it in Nimony over the kernel's calls"
   if tgt.missingImportLib.len > 0:
     quit "arkham: the Windows extern `" & tgt.missingImportLib &
       "` names no import library; annotate the declaration with " &
@@ -879,7 +888,8 @@ proc checkImportLib*(tgt: CallTarget) =
 
 proc collect*(buf: var TokenBuf; inputPath: string; tags: TagPool;
               darwin = false; windows = false; crtEntry = false;
-              freebsd = false; facts: seq[string] = @[]; efi = false): Program =
+              freebsd = false; facts: seq[string] = @[]; efi = false;
+              nifos = false): Program =
   ## `darwin` selects the Mach-O target, which links dynamically against
   ## libSystem (dyld + PLT). Unlike the static-ELF Linux target, an `importc`'d
   ## libc name there resolves through the dynamic linker, so it must go through
@@ -903,7 +913,7 @@ proc collect*(buf: var TokenBuf; inputPath: string; tags: TagPool;
                    scheme: splitModulePath(inputPath), tags: tags, facts: facts,
                    pool: buf.pool, thisModule: buf.pool.strings.getOrIncl(
                      splitModulePath(inputPath).name),
-                   darwin: darwin, windows: windows, crtEntry: crtEntry, efi: efi,
+                   darwin: darwin, windows: windows, crtEntry: crtEntry, efi: efi, nifos: nifos,
                    freebsd: freebsd)
   block:
     # A standalone `(proctype)` parsed against the shared tag pool; its cursor

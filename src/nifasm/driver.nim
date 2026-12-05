@@ -473,6 +473,47 @@ proc setupEfiEntry(ctx: var GenContext) =
   x86.emitPop(ctx.buf.data, x86.RSI)
   x86.emitRet(ctx.buf.data)
 
+proc setupNifosEntry(ctx: var GenContext) =
+  ## The entry of a nifos program (github.com/Araq/nifos, `kernel/syscalls.nim`).
+  ## The kernel starts the first thread here with rsp 16-byte aligned and
+  ## nothing in the registers worth reading. The stub
+  ##
+  ## * points FS at the thread-local block, as `setupTls` does for Linux, but by
+  ##   asking the kernel: kernel call 12, `setFsBase(rdi)`;
+  ## * calls `main.0(0, nil, nil)`: a nifos program gets its arguments by IPC,
+  ##   not on its stack (`entryReturns`, so `main` returns its status);
+  ## * ends the thread with that status: kernel call 11, `exit(rdi)`, which
+  ##   does not return (the `ud2` after it says so to anyone reading).
+  const
+    NifosExit = 11
+    NifosSetFsBase = 12
+  if ctx.target.os != TargetOS.Nifos or ctx.entrySym == nil: return
+  let hasTls = ctx.tlsOffset > 0 and ctx.tlsBlockSym != nil
+  if hasTls:
+    # Reserved and initialized exactly as `setupTls` does it for Linux.
+    ctx.bssOffset = (ctx.bssOffset + 15) and not 15
+    ctx.tlsBlockSym.size = ctx.bssOffset
+    ctx.bssOffset += (ctx.tlsOffset + 15) and not 15
+    for it in ctx.tlsInits:
+      ctx.bssInits.add (off: int64(ctx.tlsBlockSym.size) + it.off, val: it.val,
+                        size: it.size)
+  ctx.entryStubOffset = ctx.buf.data.len
+  if hasTls:
+    let pos = x86.emitLeaRipPlaceholder(ctx.buf, x86.RDI)   # rdi = &arkham.tls.0
+    ctx.gvarSites.add (pos, ctx.tlsBlockSym)
+    # The self-pointer at offset 0 (see `setupTls`).
+    x86.emitMov(ctx.buf.data, x86.MemoryOperand(base: x86.RDI), x86.RDI)
+    x86.emitMovImmToReg(ctx.buf.data, x86.RAX, NifosSetFsBase)
+    x86.emitSyscall(ctx.buf.data)
+  x86.emitMovImmToReg(ctx.buf.data, x86.RDI, 0)               # argc = 0
+  x86.emitMovImmToReg(ctx.buf.data, x86.RSI, 0)               # argv = nil
+  x86.emitMovImmToReg(ctx.buf.data, x86.RDX, 0)               # envp = nil
+  x86.emitCall(ctx.buf, LabelId(ctx.entrySym.offset))         # eax = main.0(0, nil, nil)
+  x86.emitRegExt(ctx.buf.data, x86.RDI, x86.RAX, 32, true)    # rdi = status (i32)
+  x86.emitMovImmToReg(ctx.buf.data, x86.RAX, NifosExit)
+  x86.emitSyscall(ctx.buf.data)
+  x86.emitFixed(ctx.buf.data, [0x0F'u8, 0x0B])                # ud2
+
 proc setupTlsWin(ctx: var GenContext) =
   ## Windows thread-locals. Where `setupTls` reserves one `.bss` block and points
   ## FS at it per thread, this hands the whole job to the loader: `.tls` carries a
@@ -742,6 +783,7 @@ proc assemble*(filename, outfile: string; symMap = false; emitObj = false;
     setupTlsWin(ctx)
     setupWinEntry(ctx)
     setupEfiEntry(ctx)
+    setupNifosEntry(ctx)
   else:
     setupWinCrtMain(ctx)
 

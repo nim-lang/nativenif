@@ -83,6 +83,8 @@ type
     FreeBSD
     MacOSX
     Windows
+    Nifos      # a ring-3 program of the nifos kernel: static ELF, kernel calls
+               # through `syscall` with nifos's numbers, no libc
 
   ImageFormat* = enum    ## The container the image writer produces.
     Elf        # ELF64 executable (or, with `--emit-obj`, a relocatable object)
@@ -496,6 +498,9 @@ proc targetOfArchName*(name: string; t: var Target): bool =
   # Bare-metal x86-64 is a UEFI application: x86 firmware boots nothing else
   # without a loader of our own, and it enters the image already in long mode.
   of "efi_x64": t = Target(cpu: Amd64, os: BareMetal, format: Pe)
+  # A nifos program is a static ELF like a freestanding Linux one, loaded at
+  # `elfBase`, entered through the stub `setupNifosEntry` writes.
+  of "nifos_x64": t = Target(cpu: Amd64, os: Nifos, format: Elf)
   of "linux_arm64": t = Target(cpu: Arm64, os: Linux, format: Elf)
   of "arm64": t = Target(cpu: Arm64, os: MacOSX, format: MachO)
   of "win_arm64": t = Target(cpu: Arm64, os: Windows, format: Pe)
@@ -526,6 +531,13 @@ proc efiApp*(t: Target): bool {.inline.} =
   ## it calls the entry that way and every boot or runtime service is called
   ## that way — and there is no TEB, so `win64Abi` is not the question to ask.
   t.cpu == Amd64 and t.os == BareMetal and t.format == Pe
+
+proc elfBase*(t: Target): uint64 {.inline.} =
+  ## Where an ELF executable's first segment is loaded. Linux and FreeBSD take
+  ## the traditional 0x400000. nifos keeps the lowest 512 GiB (PML4 slot 0) for
+  ## the kernel, so its programs start at 1 TiB; nothing in the image depends on
+  ## the base fitting 32 bits (code is RIP-relative, data addresses are 64-bit).
+  if t.os == Nifos: 0x0000_0100_0000_0000'u64 else: 0x40_0000'u64
 
 proc reservesShadowSpace*(t: Target): bool {.inline.} =
   ## Does every call reserve Win64's 32-byte shadow space below its stack
