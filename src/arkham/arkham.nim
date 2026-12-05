@@ -122,8 +122,10 @@ proc archOf(os, cpu: string): string =
             # OS name into a `defined()` symbol, and `defined(none)` says nothing
             # about what is being built.
             of "embedded", "baremetal": "embedded"
+            # A ring-3 program of the nifos kernel (github.com/Araq/nifos).
+            of "nifos": "nifos"
             else: quit("arkham: unknown --os:" & os &
-                       " (supported: linux, windows, macosx, freebsd, embedded)", QuitFailure)
+                       " (supported: linux, windows, macosx, freebsd, embedded, nifos)", QuitFailure)
   case osC & "/" & cpuC
   of "linux/amd64": "x64"
   of "freebsd/amd64": "freebsd_x64"
@@ -135,10 +137,11 @@ proc archOf(os, cpu: string): string =
   of "embedded/riscv32": "riscv32"
   # Bare-metal x86-64 is a UEFI application — see doc/internals/x64_efi.md.
   of "embedded/amd64": "efi_x64"
+  of "nifos/amd64": "nifos_x64"
   else:
     quit("arkham: unsupported --os/--cpu combination: " & osC & "/" & cpuC &
          " (supported: linux/amd64, freebsd/amd64, windows/amd64, linux/arm64, macosx/arm64," &
-         " embedded/arm32, embedded/avr, embedded/riscv32, embedded/amd64)",
+         " embedded/arm32, embedded/avr, embedded/riscv32, embedded/amd64, nifos/amd64)",
          QuitFailure)
 
 proc run(input, output, arch: string; board: layout.Layout; crt: bool;
@@ -153,6 +156,7 @@ proc run(input, output, arch: string; board: layout.Layout; crt: bool;
              of "win_x64", "windows_x64": generateX64(buf, input, tags, windows = true, crtEntry = crt, facts = facts, strict = strict)
              of "freebsd_x64": generateX64(buf, input, tags, crtEntry = crt, freebsd = true, facts = facts, strict = strict)
              of "efi_x64": generateX64(buf, input, tags, efi = true, facts = facts, strict = strict)
+             of "nifos_x64": generateX64(buf, input, tags, nifos = true, facts = facts, strict = strict)
              of "arm64", "aarch64", "": generateA64(buf, input, tags, facts = facts, strict = strict)
              of "linux_arm64", "linux_aarch64": generateA64(buf, input, tags, linux = true, crtEntry = crt, facts = facts, strict = strict)
              of "cortex_m", "cortexm", "thumbm":
