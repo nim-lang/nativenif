@@ -879,6 +879,19 @@ proc emitPopcountSw(g: var CodeGen; dst, scratch, mask: Reg; bits: int) =
   g.binImm(LsrA64, dst, shift)
   g.binImm(AndA64, dst, 0xFF)
 
+proc emitPopcountNeon(g: var CodeGen; dst: Reg; bits: int) =
+  ## AArch64's scalar popcount through AdvSIMD: stage the low 32/64 bits in
+  ## V0, count its bytes, reduce them, and move the scalar back. AdvSIMD is
+  ## mandatory on AArch64, so this needs no feature gate. V0 is a caller-saved
+  ## argument/return register and this builtin is a call: nothing can be live
+  ## in it at the call position.
+  let f = g.md.floatArgRegs[0]
+  g.fmovFromGpr(f, dst, bits)
+  g.ab.tree VpopcntA64:
+    g.emFReg(f, 64)
+    g.emFReg(f, 64)
+  g.fmovToGpr(dst, f, bits)
+
 proc emitBitBuiltin*(g: var CodeGen; argCurs: seq[Cursor]; builtin: string) =
   ## A GCC bit builtin lowered inline. The only ones nimony's stdlib reaches
   ## are `__builtin_popcount` and `__builtin_popcountll` (the `countBits32`/
@@ -893,6 +906,7 @@ proc emitBitBuiltin*(g: var CodeGen; argCurs: seq[Cursor]; builtin: string) =
   let scratch = g.md.intArgRegs[1]
   let mask = g.md.intArgRegs[2]
   let argSym = if argCurs[0].kind == Symbol: argCurs[0].symId else: NoSymId
+  let useZbb = g.md.arch == Rv32 and Zbb in g.md.caps
   if bits == 64 and wordBits() == 32:
     # A 64-bit argument lives in two words on a 32-bit target. Materialize it
     # once, count each half, and add the two counts. `arg` is the low word and
@@ -909,8 +923,12 @@ proc emitBitBuiltin*(g: var CodeGen; argCurs: seq[Cursor]; builtin: string) =
     g.wideLoad(arg, wide, 0)
     g.wideLoad(high, wide, 1)
     g.releaseStaleName(arg)                # the count is raw from here on
-    g.emitPopcountSw(arg, mask, swar, 32)
-    g.emitPopcountSw(high, mask, swar, 32)
+    if useZbb:
+      g.ab.tree CpopRv: (g.emReg(arg); g.emReg(arg))
+      g.ab.tree CpopRv: (g.emReg(high); g.emReg(high))
+    else:
+      g.emitPopcountSw(arg, mask, swar, 32)
+      g.emitPopcountSw(high, mask, swar, 32)
     g.binReg3(AddA64, arg, arg, high)
   else:
     g.releaseArgDest(arg, argSym)
@@ -922,7 +940,12 @@ proc emitBitBuiltin*(g: var CodeGen; argCurs: seq[Cursor]; builtin: string) =
     g.releaseStaleName(arg)                # the count is raw from here on
     g.releaseStaleName(scratch)
     g.releaseStaleName(mask)
-    g.emitPopcountSw(arg, scratch, mask, bits)
+    if g.md.arch == Arm64:
+      g.emitPopcountNeon(arg, bits)
+    elif useZbb:
+      g.ab.tree CpopRv: (g.emReg(arg); g.emReg(arg))
+    else:
+      g.emitPopcountSw(arg, scratch, mask, bits)
   if g.md.intRetReg != arg:
     g.movReg(g.md.intRetReg, arg)
 
