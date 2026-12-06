@@ -473,24 +473,59 @@ proc setupEfiEntry(ctx: var GenContext) =
   x86.emitPop(ctx.buf.data, x86.RSI)
   x86.emitRet(ctx.buf.data)
 
-proc setupNifosEntry(ctx: var GenContext) =
-  ## The entry of a nifos program (github.com/Araq/nifos, `kernel/syscalls.nim`).
-  ## The kernel starts the first thread here with rsp 16-byte aligned and
-  ## nothing in the registers worth reading. The stub
+const
+  OsStartHook = "nimOsStart.0."   ## `proc nimOsStart(tls: pointer)`, before `main`
+  OsExitHook = "nimOsExit.0."     ## `proc nimOsExit(status: int32) {.noreturn.}`
+
+proc findOsHooks(ctx: var GenContext) =
+  ## A freestanding program's OS module (nimony `--os:PATH`) defines the two
+  ## procs its entry stub calls, `nimOsStart` and `nimOsExit`. They are found by
+  ## name among the modules the program has loaded so far — the OS module is
+  ## part of `system`, which `main` always reaches — and marked used, so they
+  ## are generated with everything else `main` needs.
+  if ctx.target.os != TargetOS.Freestanding or ctx.entrySym == nil: return
+  var n = beginRead(ctx.modules.getOrQuit(MainModuleName).buf)
+  # The main module's own first (its names carry no module suffix), then
+  # every other.
+  ctx.osStartSym = ctx.scope.lookup(ctx.symIdOf("nimOsStart.0"))
+  ctx.osExitSym = ctx.scope.lookup(ctx.symIdOf("nimOsExit.0"))
+  if ctx.osStartSym != nil: discard lookupWithAutoImport(ctx, ctx.scope, "nimOsStart.0", n)
+  if ctx.osExitSym != nil: discard lookupWithAutoImport(ctx, ctx.scope, "nimOsExit.0", n)
+  var mods: seq[string] = @[]
+  for name in ctx.modules.keys:
+    if name != MainModuleName: mods.add name
+  for m in mods:
+    if ctx.osStartSym == nil:
+      ctx.osStartSym = lookupWithAutoImport(ctx, ctx.scope, OsStartHook & m, n)
+    if ctx.osExitSym == nil:
+      ctx.osExitSym = lookupWithAutoImport(ctx, ctx.scope, OsExitHook & m, n)
+  if ctx.osExitSym == nil:
+    quit "nifasm: a freestanding program needs `proc nimOsExit(status: int32)` " &
+         "(`exportc`, in its OS module) to end with main's result"
+
+proc callHook(ctx: var GenContext; sym: Symbol) =
+  if sym.offset == -1:
+    sym.offset = int(ctx.buf.createLabel())
+  x86.emitCall(ctx.buf, LabelId(sym.offset))
+
+proc setupFreestandingEntry(ctx: var GenContext) =
+  ## The entry of a program for a kernel nifasm knows nothing about (`elf_x64`;
+  ## nimony `--os:PATH`). Everything kernel-specific is the OS module's; the
+  ## stub only orders it, entered with rsp 16-byte aligned:
   ##
-  ## * points FS at the thread-local block, as `setupTls` does for Linux, but by
-  ##   asking the kernel: kernel call 12, `setFsBase(rdi)`;
-  ## * calls `main.0(0, nil, nil)`: a nifos program gets its arguments by IPC,
-  ##   not on its stack (`entryReturns`, so `main` returns its status);
-  ## * ends the thread with that status: kernel call 11, `exit(rdi)`, which
-  ##   does not return (the `ud2` after it says so to anyone reading).
-  const
-    NifosExit = 11
-    NifosSetFsBase = 12
-  if ctx.target.os != TargetOS.Nifos or ctx.entrySym == nil: return
+  ## * the thread-local block, reserved as `setupTls` does for Linux, with its
+  ##   self-pointer at offset 0, goes to `nimOsStart(block)` — whose job is to
+  ##   make it the FS base. Without thread-locals there is no call, and with
+  ##   them and no `nimOsStart` the program is refused;
+  ## * `main.0(0, nil, nil)`: such a kernel passes arguments its own way;
+  ## * `nimOsExit(status)` with main's result, which does not return (the `ud2`
+  ##   after it says so to anyone reading).
+  if ctx.target.os != TargetOS.Freestanding or ctx.entrySym == nil: return
   let hasTls = ctx.tlsOffset > 0 and ctx.tlsBlockSym != nil
   if hasTls:
-    # Reserved and initialized exactly as `setupTls` does it for Linux.
+    if ctx.osStartSym == nil:
+      quit "nifasm: this program has thread-locals, so its OS module must define " &
+           "`proc nimOsStart(tls: pointer)` (`exportc`) to point FS at their block"
     ctx.bssOffset = (ctx.bssOffset + 15) and not 15
     ctx.tlsBlockSym.size = ctx.bssOffset
     ctx.bssOffset += (ctx.tlsOffset + 15) and not 15
@@ -501,17 +536,14 @@ proc setupNifosEntry(ctx: var GenContext) =
   if hasTls:
     let pos = x86.emitLeaRipPlaceholder(ctx.buf, x86.RDI)   # rdi = &arkham.tls.0
     ctx.gvarSites.add (pos, ctx.tlsBlockSym)
-    # The self-pointer at offset 0 (see `setupTls`).
     x86.emitMov(ctx.buf.data, x86.MemoryOperand(base: x86.RDI), x86.RDI)
-    x86.emitMovImmToReg(ctx.buf.data, x86.RAX, NifosSetFsBase)
-    x86.emitSyscall(ctx.buf.data)
+    callHook(ctx, ctx.osStartSym)
   x86.emitMovImmToReg(ctx.buf.data, x86.RDI, 0)               # argc = 0
   x86.emitMovImmToReg(ctx.buf.data, x86.RSI, 0)               # argv = nil
   x86.emitMovImmToReg(ctx.buf.data, x86.RDX, 0)               # envp = nil
   x86.emitCall(ctx.buf, LabelId(ctx.entrySym.offset))         # eax = main.0(0, nil, nil)
-  x86.emitRegExt(ctx.buf.data, x86.RDI, x86.RAX, 32, true)    # rdi = status (i32)
-  x86.emitMovImmToReg(ctx.buf.data, x86.RAX, NifosExit)
-  x86.emitSyscall(ctx.buf.data)
+  x86.emitMov(ctx.buf.data, x86.RDI, x86.RAX)                 # edi = status
+  callHook(ctx, ctx.osExitSym)
   x86.emitFixed(ctx.buf.data, [0x0F'u8, 0x0B])                # ud2
 
 proc setupTlsWin(ctx: var GenContext) =
@@ -631,7 +663,7 @@ proc writeFirmware(ctx: var GenContext; outfile: string; memMap: elf32.MemoryMap
 
 proc assemble*(filename, outfile: string; symMap = false; emitObj = false;
                listing = ""; debugInfo = true;
-               memMap = elf32.defaultMemoryMap()) =
+               memMap = elf32.defaultMemoryMap(); imageBase = 0'u64) =
   var buf = parseFromFile(filename, sharedTags = asmTags)
   # The main module's pool is shared with every foreign module (getDecl is passed
   # `ctx.pool`), so a `SymId` from ANY cursor is a valid key in the one scope table.
@@ -730,6 +762,12 @@ proc assemble*(filename, outfile: string; symMap = false; emitObj = false;
   let mainModule = ctx.modules.getOrQuit(MainModuleName)   # a ref: its `buf` is not `ctx`'s
   var n1 = beginRead(mainModule.buf)
   pass1(n1, scope, ctx, MainModuleName, mainModule.buf)
+  if imageBase != 0:
+    # Only an executable ELF has a load address of its own choosing: a PE's is
+    # the loader's to move, a firmware image's is the board's (`--flash`).
+    if ctx.target.format != ImageFormat.Elf or ctx.emitObj:
+      quit "nifasm: --image-base applies to an ELF executable only"
+    ctx.target.imageBase = imageBase
 
   # x86-64: a thread-local is read/written as `FS:[sym.offset]` with the
   # displacement baked at the *reference* site (no relocation), so every tvar's
@@ -763,6 +801,7 @@ proc assemble*(filename, outfile: string; symMap = false; emitObj = false;
   # This marks symbols as used via lookupWithAutoImport when they are referenced
   var n = beginRead(ctx.modules.getOrQuit(MainModuleName).buf)
   pass2(n, ctx)
+  findOsHooks(ctx)
 
   # Process all pending symbols (both main module and foreign modules)
   # This generates code only for symbols that were actually referenced (dead code elimination)
@@ -783,7 +822,7 @@ proc assemble*(filename, outfile: string; symMap = false; emitObj = false;
     setupTlsWin(ctx)
     setupWinEntry(ctx)
     setupEfiEntry(ctx)
-    setupNifosEntry(ctx)
+    setupFreestandingEntry(ctx)
   else:
     setupWinCrtMain(ctx)
 

@@ -83,8 +83,8 @@ type
     FreeBSD
     MacOSX
     Windows
-    Nifos      # a ring-3 program of the nifos kernel: static ELF, kernel calls
-               # through `syscall` with nifos's numbers, no libc
+    Freestanding  # a static ELF for a kernel nifasm knows nothing about: the
+                  # program's OS module supplies the entry hooks and the base
 
   ImageFormat* = enum    ## The container the image writer produces.
     Elf        # ELF64 executable (or, with `--emit-obj`, a relocatable object)
@@ -101,6 +101,7 @@ type
     cpu*: Cpu
     os*: TargetOS
     format*: ImageFormat
+    imageBase*: uint64   ## `--image-base:`; 0: the format's default (`elfBase`)
 
   ImportedLib* = object
     name*: string     # Library path (e.g. "/usr/lib/libSystem.B.dylib")
@@ -234,6 +235,7 @@ type
     tlvData*: seq[byte]            # the __thread_data init template (concatenated per-thread initial values, arm64/macOS)
     tlsOffset*: int  # Current TLS offset for thread-local variables (x86)
     bssOffset*: int  # Current offset in .bss section
+    osStartSym*, osExitSym*: Symbol  ## a freestanding program's entry hooks
     modules*: Table[string, LoadedModule]  # Cache of loaded foreign modules
     pool*: Pool          # The main module's literal/symbol pool. Foreign decls are
                         # interned into it too (getDecl is passed `ctx.pool`), so every
@@ -498,9 +500,9 @@ proc targetOfArchName*(name: string; t: var Target): bool =
   # Bare-metal x86-64 is a UEFI application: x86 firmware boots nothing else
   # without a loader of our own, and it enters the image already in long mode.
   of "efi_x64": t = Target(cpu: Amd64, os: BareMetal, format: Pe)
-  # A nifos program is a static ELF like a freestanding Linux one, loaded at
-  # `elfBase`, entered through the stub `setupNifosEntry` writes.
-  of "nifos_x64": t = Target(cpu: Amd64, os: Nifos, format: Elf)
+  # A program for a kernel of the user's own (nimony `--os:PATH`): a static
+  # ELF loaded at `elfBase`, entered through `setupFreestandingEntry`.
+  of "elf_x64": t = Target(cpu: Amd64, os: Freestanding, format: Elf)
   of "linux_arm64": t = Target(cpu: Arm64, os: Linux, format: Elf)
   of "arm64": t = Target(cpu: Arm64, os: MacOSX, format: MachO)
   of "win_arm64": t = Target(cpu: Arm64, os: Windows, format: Pe)
@@ -533,11 +535,11 @@ proc efiApp*(t: Target): bool {.inline.} =
   t.cpu == Amd64 and t.os == BareMetal and t.format == Pe
 
 proc elfBase*(t: Target): uint64 {.inline.} =
-  ## Where an ELF executable's first segment is loaded. Linux and FreeBSD take
-  ## the traditional 0x400000. nifos keeps the lowest 512 GiB (PML4 slot 0) for
-  ## the kernel, so its programs start at 1 TiB; nothing in the image depends on
-  ## the base fitting 32 bits (code is RIP-relative, data addresses are 64-bit).
-  if t.os == Nifos: 0x0000_0100_0000_0000'u64 else: 0x40_0000'u64
+  ## Where an ELF executable's first segment is loaded: `--image-base:` if it
+  ## was given (a freestanding kernel's address-space layout is its own), else
+  ## the traditional 0x400000. Nothing in the image depends on the base
+  ## fitting 32 bits: code is RIP-relative and data addresses are 64-bit.
+  if t.imageBase != 0: t.imageBase else: 0x40_0000'u64
 
 proc reservesShadowSpace*(t: Target): bool {.inline.} =
   ## Does every call reserve Win64's 32-byte shadow space below its stack
