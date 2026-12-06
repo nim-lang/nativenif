@@ -13,8 +13,40 @@
   (pragmas
    (importc "exit"))
   (stmts .))
- (gvar :LUT.0 .
-  (array Pair.0 10).)
+ (const :LUT.0 .
+  (array Pair.0 10)
+  (aconstr
+   (array Pair.0 10)
+   (oconstr Pair.0
+    (kv a.0 0)
+    (kv b.0 0))
+   (oconstr Pair.0
+    (kv a.0 1)
+    (kv b.0 2))
+   (oconstr Pair.0
+    (kv a.0 2)
+    (kv b.0 4))
+   (oconstr Pair.0
+    (kv a.0 3)
+    (kv b.0 6))
+   (oconstr Pair.0
+    (kv a.0 4)
+    (kv b.0 8))
+   (oconstr Pair.0
+    (kv a.0 5)
+    (kv b.0 10))
+   (oconstr Pair.0
+    (kv a.0 6)
+    (kv b.0 12))
+   (oconstr Pair.0
+    (kv a.0 7)
+    (kv b.0 14))
+   (oconstr Pair.0
+    (kv a.0 8)
+    (kv b.0 16))
+   (oconstr Pair.0
+    (kv a.0 9)
+    (kv b.0 18))))
  (proc :use.0
   (params
    (param :w.0 .
@@ -36,22 +68,6 @@
   (pragmas
    (exportc "main"))
   (stmts
-   (var :k.0 .
-    (i 64)0)
-   (while
-    (lt k.0 10)
-    (stmts
-     (asgn
-      (dot
-       (at LUT.0 k.0)a.0 0)k.0)
-     (asgn
-      (dot
-       (at LUT.0 k.0)b.0 0)
-      (add
-       (i 64)k.0 k.0))
-     (asgn k.0
-      (add
-       (i 64)k.0 1))))
    (var :i.0 .
     (i 64)0)
    (var :s.0 .
