@@ -243,13 +243,6 @@ type
                                              ## in the analyser's view of a `div` node says
                                              ## "call" — so the frame has to be forced from
                                              ## here. Reset per proc; read by `computeFrame`.
-    preWide*: Table[int, SymId]              ## 32-bit targets: a 64-bit `div`/`mod` inside
-                                             ## a call ARGUMENT, keyed by its buffer position
-                                             ## and already produced into this stack slot
-                                             ## before the call's `(prepare)` window opened
-                                             ## — the divider is a `bl` that clobbers the
-                                             ## argument registers. Consumed (and removed)
-                                             ## by the one evaluation it stands in for.
     needsUDiv64*, needsSDiv64*: bool         ## Cortex-M, MODULE-scope: emit the 64-bit
                                              ## division routines, and only if something
                                              ## divides
