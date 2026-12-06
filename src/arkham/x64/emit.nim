@@ -675,6 +675,25 @@ proc stagingCapacity*(g: var CodeGen): int =
     if r notin g.stagingHeld and regFreeForTemp(g, r) and not g.regHoldsLiveLocal(r):
       inc result
 
+proc stagingFreeNow*(g: var CodeGen; exclude: set[Reg]): int =
+  ## How many distinct registers `pickStagingScratch` could hand out right now,
+  ## not counting `exclude`. Mirrors its three loops without their side effects,
+  ## so a lowering that needs several picks can fall back to one that needs
+  ## fewer BEFORE it emits anything (`emitDivByMagic`).
+  var free: set[Reg] = {}
+  for i in 0 ..< g.md.intTempRegs.len:
+    let r = g.md.intTempRegs[i]
+    if regFreeForTemp(g, r) and not g.regHoldsLiveLocal(r): free.incl r
+  for r in StagingCandidates.toOpenArray(0, stressLimit(StagingCandidates.len) - 1):
+    if not g.plan.isSealed(r) and not g.rb.isAccum(r) and
+       not g.rb.isBoundTemp(r) and not g.regHoldsLiveLocal(r) and
+       r notin g.rawHomeRegs:
+      free.incl r
+  for i in 0 ..< g.md.intCalleeSaved.len:
+    let r = g.md.intCalleeSaved[i]
+    if regFreeForTemp(g, r) and not g.regHoldsLiveLocal(r): free.incl r
+  result = card(free - exclude - g.plan.sealed)
+
 export bridges
 
 template withBridges*(g: var CodeGen; demand: BridgeDemand; what: string;
