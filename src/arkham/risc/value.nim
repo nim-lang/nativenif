@@ -74,6 +74,7 @@ proc emitWideToNarrow(g: var CodeGen; innerC, targetC: Cursor;
 proc wideRet*(g: var CodeGen; c: Cursor)
 proc wideValueIntoTemp*(g: var CodeGen; valC: Cursor): SymId
 proc wideValueSlot(g: var CodeGen; c: Cursor): WideRef
+proc preWideHelperCalls(g: var CodeGen; n: Cursor)
 # MODEL: the `pickStaging` action in proofs/arkham_bindings.tla — only ever returns a
 # register with no live owner (the `Free` guard); staging on an occupied reg breaks
 # NoSharedRegister. Change this ⇒ re-check that action.
@@ -3518,6 +3519,10 @@ proc emitCall*(g: var CodeGen; c: Cursor; dest: var Location; hiddenPtr = false;
   for j in 0 ..< argCurs.len:
     if plan.args[j].isWideScalar or g.isWideExpr(argCurs[j]):
       wideArgSlots[j] = g.wideValueIntoTemp(argCurs[j])
+    else:
+      # Not a 64-bit value, but its evaluation may still divide in 64 bits:
+      # `use(s, LUT[i mod 10])` passes an aggregate whose ADDRESS does (#3351).
+      g.preWideHelperCalls(argCurs[j])
   # ── chibicc's shape, as on x86-64 (see `x64/value.nim` for the full argument).
   #
   # Phase 1 runs EVERY argument expression and reduces each register-passed word
@@ -3533,7 +3538,9 @@ proc emitCall*(g: var CodeGen; c: Cursor; dest: var Location; hiddenPtr = false;
   # No RISC machine here pins an argument register to an instruction
   # (`divRemReg` / `shiftCountReg` are `NoReg`), so no source is ever destroyed
   # by a later argument; the rule is kept in the x64 shape anyway. MODEL:
-  # proofs/call_marshal.tla, `Fixed = {}` (the runner's `risc` row).
+  # proofs/call_marshal.tla, `Fixed = {}` (the runner's `risc` row). The one
+  # thing that WOULD destroy them — a 32-bit target's 64-bit divider, a `bl`
+  # through r0–r3 — never runs in here: the pre-pass above produced it.
   #
   # From here to the `(call)` marker, an argument that has been loaded is LIVE in
   # its ABI register: nothing else may take it (`stagedArgs`), and on Cortex-M —
@@ -4510,6 +4517,18 @@ proc emitInstr*(g: var CodeGen; c: Cursor; dest: var Location) =
 # ── minting and resolving ───────────────────────────────────────────────────
 
 proc emitWideInto(g: var CodeGen; c0: Cursor; dst: WideRef)
+
+proc takePreWide(g: var CodeGen; c: Cursor): SymId =
+  ## The slot `preWideHelperCalls` produced the 64-bit value at `c` into, or
+  ## `NoSymId`. Taken ONCE: the entry stands in for exactly one evaluation, and an
+  ## expression emitted again later (a loop condition) must compute afresh.
+  result = NoSymId
+  if g.preWide.len > 0:
+    let p = g.posOf(c)
+    if g.preWide.hasKey(p):
+      result = g.preWide.getOrQuit(p)
+      g.preWide.del p
+
 proc wideLvalRef(g: var CodeGen; c: Cursor; scratch: var Reg): WideRef =
   ## The eight bytes an lvalue expression denotes: `(deref p)`, `(dot o f)`,
   ## `(at a i)`. The address goes into a scratch register; the caller frees it.
@@ -4530,6 +4549,8 @@ proc wideValueSlot(g: var CodeGen; c: Cursor): WideRef =
   ## possible; a plain stack home (which is where every 64-bit local already
   ## lives) costs nothing.
   let cc = stripParens(c)
+  let pre = g.takePreWide(cc)
+  if pre != NoSymId: return slotWide(pre)
   if cc.kind == Symbol:
     let home = g.plan.locationOfSym(cc.symId, g.posOf(cc))
     if home.kind == NamedStack: return slotWide(home.name)
@@ -4694,6 +4715,10 @@ proc emitWideInto(g: var CodeGen; c0: Cursor; dst: WideRef) =
   ## by `movImm`, which is a 32-bit move here, so `4294967296` would widen from a
   ## truncated 0.
   let c = stripParens(c0)
+  let pre = g.takePreWide(c)
+  if pre != NoSymId:
+    g.wideCopy(dst, slotWide(pre))
+    return
   let isLiteral = c.kind in {IntLit, UIntLit, CharLit} or
                   (c.kind == TagLit and
                    c.exprKind in {TrueC, FalseC, NilC, SizeofC})
@@ -4957,6 +4982,25 @@ proc wideValueIntoTemp*(g: var CodeGen; valC: Cursor): SymId =
   ## because the value has to exist BEFORE its destination address is computed
   ## (its evaluation may contain a call, which a staging bridge does not survive).
   g.wideValueSlot(valC).name
+
+proc preWideHelperCalls(g: var CodeGen; n: Cursor) =
+  ## Produce every OUTERMOST 64-bit `div`/`mod` under the call argument `n` into a
+  ## stack slot now, before the call's `(prepare)` window opens, and leave the slot
+  ## in `preWide` for the evaluation inside the window to read. The divider is a
+  ## `bl` taking r0–r3, and inside the window those hold the arguments already
+  ## staged — the same reason a 64-bit ARGUMENT is produced up front, reaching
+  ## the argument that is not 64 bits itself but divides in 64 bits on the way
+  ## (an aggregate whose index does). Nothing to find where a 64-bit value fits
+  ## one register: `isWideExpr` is false there by construction.
+  if n.kind != TagLit: return
+  if n.exprKind in {DivC, ModC} and g.isWideExpr(n):
+    g.preWide[g.posOf(n)] = g.wideValueIntoTemp(n)
+    return
+  var cc = n
+  cc.into:
+    while cc.hasMore:
+      g.preWideHelperCalls(cc)
+      skip cc
 
 # ── 64-bit division ─────────────────────────────────────────────────────────
 #
