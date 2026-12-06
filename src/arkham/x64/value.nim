@@ -983,7 +983,10 @@ proc prematLval*(g: var CodeGen; c: Cursor; asBase = false; hint = NoReg;
       let atPos = cursorToPosition(g.buf[], c)
       var cc = c
       cc.into:
+        var idxPeek = cc; skip idxPeek
+        let clob = g.sealIndexClobbers(idxPeek)         # an emit-time base staging pick
         g.prematLval(cc, asBase = true, hint = hint); skip cc   # base IS indexed by THIS at
+        g.plan.unseal clob
         if cc.kind notin {IntLit, UIntLit}:             # register index → its reg
           g.prematAddrVal(cc)                           # follow steals
         while cc.hasMore: skip cc
@@ -992,7 +995,10 @@ proc prematLval*(g: var CodeGen; c: Cursor; asBase = false; hint = NoReg;
       let patPos = cursorToPosition(g.buf[], c)
       var cc = c
       cc.into:
+        var idxPeek = cc; skip idxPeek
+        let clob = g.sealIndexClobbers(idxPeek)         # a spilled pointer's reload
         g.prematAddrVal(cc)                             # the pointer → its register (follow steals)
+        g.plan.unseal clob
         skip cc
         if cc.kind notin {IntLit, UIntLit}:             # register index → its reg
           g.prematAddrVal(cc)                           # follow steals
@@ -2644,12 +2650,17 @@ proc emitDivByMagic(g: var CodeGen; divC: Cursor; dval: int64;
   g.emitValue(divC, aD)                                 # dividend → rax
   # The dividend is still needed after `mul` overwrites rax: by the fixups and
   # by the remainder. The unsigned no-add quotient alone does without it.
+  # Both picks are read after `mul`, which writes rdx as well as rax: neither
+  # may land there (a dividend copy in rdx was the high half by the remainder).
   let keepN = signed or m.add or wantRem
+  let hiSealed = {hiR} - g.plan.sealed
+  g.plan.seal hiSealed
   var nR = NoReg
   if keepN:
     nR = g.pickStagingSealed("a magic-division dividend", ScalarSlot, avoid = acc)
     g.movReg(nR, acc)
   let mR = g.pickStagingSealed("a magic-division multiplier", ScalarSlot, avoid = acc)
+  g.plan.unseal hiSealed
   g.movImm(mR, cast[int64](m.magic))
   # `mul` writes rdx:rax without naming them, like `idiv`: the value in rax is
   # the dividend being consumed, rdx is proved free above.

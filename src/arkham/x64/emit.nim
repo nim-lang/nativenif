@@ -2142,6 +2142,18 @@ proc resolveLvalVal*(g: var CodeGen; c: Cursor; dest: var Location) =
       dest = needsReg(g.exprSlot(c))
     g.forceRegDest(dest)                            # computed: reserve the result
 
+proc sealIndexClobbers*(g: var CodeGen; idx: Cursor): set[Reg] =
+  ## An `(at base idx)` / `(pat p idx)` materializes its base BEFORE its index
+  ## and reads it back AFTER, so the base's register must survive the index's
+  ## evaluation. A calling index is `held`'s business; this is the other way an
+  ## index destroys registers: an instruction the ISA pins to one
+  ## (`fixedRegsClobberedBy` — rax/rdx for a division, rcx for a variable
+  ## shift). Seal those for the base's picks, so `LUT[i mod 10]` does not stage
+  ## `&LUT` in the rax its dividend is about to take (#3351). Returns what it
+  ## sealed, for the caller to `unseal` once the base is decided.
+  result = g.fixedRegsClobberedBy(idx) - g.plan.sealed
+  g.plan.seal result
+
 proc getExpr*(g: var CodeGen; n: var Cursor; held: bool; what: string) =
   ## PHASE B acquire: home the lvalue-embedded value at `n` and plan it there,
   ## advancing `n` past it. The twin of the planner's `getSym`, and the difference is
