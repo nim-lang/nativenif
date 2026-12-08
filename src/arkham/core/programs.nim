@@ -1899,6 +1899,46 @@ proc aggrByteSize*(p: var Program; typeSym: SymId): int =
 
 # ── structural type navigation (the pieces arkham's `getType` walks) ────────
 
+proc findFieldType(c: var Cursor; field: SymId; res: var Cursor): bool =
+  ## Search the field children from `c` to the end of the enclosing object for
+  ## `field`, storing its type in `res`. An object VARIANT's fields live in
+  ## `(union …)` branches, and a branch body is an `(object . …)` whose
+  ## children may be a union again: a `case` nested in a branch.
+  result = false
+  while c.hasMore:
+    if c.kind == TagLit and c.typeKind == UnionT:
+      # Each branch is `(of RANGES BODY)` / `(else BODY)` whose body is an
+      # `(object . fld* union*)`, or `.` when it declares no fields (`of x: nil`).
+      var u = c
+      u.into:
+        while u.hasMore:
+          var br = unionBranchBody(u)
+          if br.kind == TagLit and br.substructureKind == FldU:
+            var fc = br                       # a `{.union.}` member: a bare field
+            fc.into:
+              let fn = fc.symId; inc fc
+              skip fc                         # field-pragmas
+              if fn == field:
+                res = fc
+                return true
+              while fc.hasMore: skip fc
+          elif br.kind != DotToken:
+            br.into:
+              skip br                         # branch base slot (`.`)
+              if findFieldType(br, field, res): return true
+          skip u
+      skip c
+    else:
+      var f = c
+      f.into:                                 # (fld :name pragmas type)
+        let fn = f.symId; inc f
+        skip f                                # field-pragmas
+        if fn == field:
+          res = f                             # field type (a copy)
+          return true
+        while f.hasMore: skip f
+      skip c
+
 proc fieldType*(p: var Program; objType: Cursor; field: SymId): Cursor =
   ## The structural type cursor of `field` in a resolved `(object …)` type.
   ## An inherited field (the Leng `(dot base field depth)` selector counts the
@@ -1930,32 +1970,7 @@ proc fieldType*(p: var Program; objType: Cursor; field: SymId): Cursor =
     baseType = oc                             # base / inheritance (a type, or `.`)
     hasBase = oc.kind != DotToken
     skip oc
-    while oc.hasMore:
-      if oc.kind == TagLit and oc.typeKind == UnionT:
-        # An object VARIANT: search each branch's fields. A branch is `(of RANGES
-        # BODY)` / `(else BODY)` whose body is an `(object . fld*)`, or `.` when it
-        # declares no fields (`of x: nil`) and so has nothing to find.
-        var u = oc
-        u.into:
-          while u.hasMore:
-            var br = unionBranchBody(u)
-            if br.kind != DotToken:
-              br.into:
-                skip br                        # branch base slot (`.`)
-                while br.hasMore:
-                  br.into:                     # (fld :name pragmas type)
-                    let fn = br.symId; inc br
-                    skip br                     # field-pragmas
-                    result = br; skip br
-                    if fn == field: return
-            skip u
-        skip oc
-      else:
-        oc.into:                              # (fld :name pragmas type)
-          let fn = oc.symId; inc oc
-          skip oc                             # field-pragmas
-          result = oc; skip oc                # field type (a copy)
-          if fn == field: return
+    if findFieldType(oc, field, result): return
   if hasBase:                                 # not here → look in the inherited base
     return fieldType(p, resolveType(p, baseType), field)
   raiseAssert "arkham: field '" & symString(p.pool, field) & "' not found"
