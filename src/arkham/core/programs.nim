@@ -1813,6 +1813,29 @@ proc memIntrinsicProcs*(p: var Program): Table[SymId, IntrinsicOp] =
     let op = instrTargetOf(p, id).op
     if op.isMemOp: result[id] = op
 
+proc memCallProcs*(p: var Program): HashSet[SymId] =
+  ## Pool ids of every proc CALLED in this module that lowers inline as C
+  ## `memcpy` (`CallTarget.memIntrin == "memcpy"`), local or foreign: the
+  ## planner's copyMem-temporary promotion keys on exactly this set.
+  result = initHashSet[SymId]()
+  var seen = initHashSet[SymId]()
+  var callees: seq[SymId] = @[]
+  for pi in p.procs:
+    if pi.isAsm: continue
+    var b = pi.decl
+    b.into:
+      inc b; skip b; skip b; skip b             # name, params, ret, pragmas
+      while b.hasMore: (collectCallees(b, seen, callees, p.facts); skip b)
+  for id in callees:
+    if p.callTarget.hasKey(id):
+      if p.callTarget.getOrQuit(id).memIntrin == "memcpy": result.incl id
+    elif isForeignSym(p, id):
+      var found = false
+      let d = lookupForeignDecl(p, id, found)
+      if found and d.stmtKind == ProcS and
+          foreignCallTarget(p, id).memIntrin == "memcpy":
+        result.incl id
+
 # ── the block-memory rows ─────────────────────────────────────────────────────
 #
 #   (instr zeroMemIns (haddr D) [N])

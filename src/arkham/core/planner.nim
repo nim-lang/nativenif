@@ -1588,10 +1588,109 @@ proc settleFloatBorrows(b: var Builder; procDecl: Cursor) =
     if name notin b.inheritedHomes: b.demoteToStack name
     dec i
 
+type
+  MemScan = object
+    ## Facts for the copyMem-temporary promotion scan (`memPromotableSizes`):
+    ## every `(addr sym)` use position per symbol, the qualifying memcpy
+    ## positions → copy size, and each local's declared slot.
+    addrUses: Table[SymId, HashSet[int]]
+    qualifying: Table[int, int64]
+    declSlots: Table[SymId, AsmSlot]
+
+proc collectOperandSyms(n0: Cursor; into: var HashSet[SymId]) =
+  var n = n0
+  if n.kind == Symbol:
+    into.incl n.symId
+    return
+  if n.kind != TagLit: return
+  n.loopInto:
+    collectOperandSyms(n, into)
+    skip n
+
+proc peelMemAddrArg(b: Builder; c: Cursor): (SymId, int) =
+  ## `(conv|cast (ptr _) (addr SYM))` → `(SYM, the addr node's position)`;
+  ## anything else → `(NoSymId, 0)`.
+  var a = c
+  while a.kind == TagLit and a.exprKind in {ConvC, CastC}:
+    inc a; skip a                # type child → operand
+  if a.kind != TagLit or a.exprKind != AddrC: return (NoSymId, 0)
+  let apos = b.posOf(a)
+  inc a                          # the lvalue
+  if a.kind == Symbol: (a.symId, apos) else: (NoSymId, apos)
+
+proc scanMemAddr(b: var Builder; s: var MemScan; n0: Cursor;
+                 memCalls: HashSet[SymId]) =
+  var n = n0
+  if n.kind != TagLit: return
+  if n.stmtKind == VarS:
+    var cc = n
+    inc cc                       # name
+    if cc.kind == SymbolDef:
+      let nm = cc.symId
+      inc cc; skip cc            # pragmas → type
+      s.declSlots[nm] = slotOf(b.prog[], cc)
+  if n.stmtKind == CallS:
+    let callee = sub(n)
+    if callee.hasMore and callee.kind == Symbol and callee.symId in memCalls:
+      var args: seq[Cursor] = @[]
+      var cc = n
+      cc.into:
+        skip cc                  # callee → arguments
+        while cc.hasMore:
+          args.add cc; skip cc
+      if args.len >= 3:
+        let (ok, cnt) = constFold(b.prog[], args[2])
+        if ok and cnt >= 1 and cnt <= 64:
+          for k in 0 .. 1:
+            let (sym, apos) = peelMemAddrArg(b, args[k])
+            if sym != NoSymId: s.qualifying[apos] = cnt
+  if n.exprKind == AddrC:
+    let apos = b.posOf(n)
+    var operand = n; inc operand
+    var syms = initHashSet[SymId]()
+    collectOperandSyms(operand, syms)
+    for sym in syms:
+      if not s.addrUses.hasKey(sym):
+        s.addrUses[sym] = initHashSet[int]()
+      s.addrUses.getOrQuit(sym).incl apos
+  n.loopInto:
+    if n.stmtKind != ProcS:        # nested decls are not this proc's locals
+      scanMemAddr(b, s, n, memCalls)
+    skip n
+
+proc memPromotableSizes(b: var Builder; decl: Cursor;
+                        memCalls: HashSet[SymId]): Table[SymId, int64] =
+  ## Locals whose EVERY `(addr sym)` use is a dest/src operand of a
+  ## statement-position `memcpy` call with one compile-time size — the
+  ## `endians.swap64` temporary (issue #228) — mapped to that size, provided
+  ## the local is an unsigned scalar no wider than a word. The result of such
+  ## a call is dead (statement position), so the address never escapes; the
+  ## emitters' unrolled memcpy forwards these operands register↔memory
+  ## directly, which is what makes a register home sound here.
+  result = initTable[SymId, int64]()
+  if memCalls.len == 0 or b.md.arch == Avr: return
+  var s = MemScan(addrUses: initTable[SymId, HashSet[int]](),
+                  qualifying: initTable[int, int64](),
+                  declSlots: initTable[SymId, AsmSlot]())
+  scanMemAddr(b, s, decl, memCalls)
+  for sym, positions in s.addrUses:
+    if sym notin s.declSlots: continue
+    let slot = s.declSlots.getOrQuit(sym)
+    if slot.kind != AUInt or slot.size <= 0 or slot.size > wordSize(): continue
+    var size = -1'i64
+    var ok = positions.len > 0
+    for p in positions:
+      let q = s.qualifying.getOrDefault(p, -1)
+      if q < 0 or (size >= 0 and q != size):
+        ok = false; break
+      size = q
+    if ok and size == slot.size: result[sym] = size
+
 proc allocateProc*(buf: var TokenBuf; procDecl: Cursor; an: ProcAnalysis;
                    prog: var Program; md, entryMd: MachineDesc; tc: TypeCtx;
                    presealed: set[Reg] = {};
-                   nrvo: tuple[sym: SymId; reg: Reg] = (NoSymId, NoReg)): Plan =
+                   nrvo: tuple[sym: SymId; reg: Reg] = (NoSymId, NoReg);
+                   memCalls: HashSet[SymId] = initHashSet[SymId]()): Plan =
   ## Allocate storage for the params and locals of `procDecl` in a SINGLE walk
   ## over the tree (the decl-only pre-pass of the fused value core; expression
   ## temporaries are decided at emission). The model (codegen.c + optimistic
@@ -1631,6 +1730,18 @@ proc allocateProc*(buf: var TokenBuf; procDecl: Cursor; an: ProcAnalysis;
   b.plan.nrvoReg = nrvo.reg
   b.plan.divRegClobbered = an.clobbersDivReg
   b.plan.shiftRegClobbered = an.clobbersShiftReg
+  # copyMem-temporary promotion (issue #228): a local whose address is taken
+  # ONLY as a constant-size memcpy operand keeps a register home instead of
+  # spilling to a stack slot the copies then round-trip through. Clear the
+  # analyser's AddrTaken verdict for exactly those locals in this copy of the
+  # analysis (the driver's own `an` is untouched); the alias set below then
+  # excludes them too, which is sound because their address never escapes —
+  # the emitters forward the qualifying copies register↔memory directly.
+  block:
+    let promoted = memPromotableSizes(b, procDecl, memCalls)
+    for name in promoted.keys:
+      if b.an.vars.hasKey(name):
+        b.an.vars.getOrQuit(name).props.excl AddrTaken
   # The alias set, straight from the analyser's per-var props: the emitter's
   # store-forwarding mirrors need it, and it is a whole-proc fact, so it is copied
   # once here rather than re-derived per query (see `Plan.aliasable`).

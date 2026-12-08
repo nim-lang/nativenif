@@ -116,6 +116,7 @@ proc genProc(g: var CodeGen; info: ProcInfo) =
     g.cleanSigProcs = cleanSigProcs(g.prog)
     g.noReturnProcs = noReturnProcs(g.prog)
     g.prog.memIntrinsics = memIntrinsicProcs(g.prog)
+    g.memCallProcs = memCallProcs(g.prog)
     g.cleanSigComputed = true
   let an = analyseProc(g.buf[], info.decl,
                        cleanCallees = g.cleanSigProcs,
@@ -174,7 +175,8 @@ proc genProc(g: var CodeGen; info: ProcInfo) =
                    not nrvoDisabled: nrvoLocal(info.decl)
                 else: NoSymId
   g.plan = allocateProc(g.buf[], info.decl, an, g.prog, x64MachineA, g.entryMd,
-                        g.typeCtx, preseal, nrvo = (nrvoSym, RBX))
+                        g.typeCtx, preseal, nrvo = (nrvoSym, RBX),
+                        memCalls = g.memCallProcs)
   g.curProcName = g.spelling(info.asmName)
   # Can an address into THIS frame exist at all? Only a stack-homed symbol has one —
   # a spilled scalar, an aggregate, an address-taken local (`AddrTaken` spills by

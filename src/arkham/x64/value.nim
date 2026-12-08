@@ -546,6 +546,22 @@ proc binFold(g: var CodeGen; op: X64Inst; dest: Reg; loc: Location; opCur: Curso
   else:
     g.binMemLval(op, dest, opCur)
 
+proc memRegLocal(g: var CodeGen; arg: Cursor; n: int64): (SymId, Reg) =
+  ## If `arg` is `(conv|cast (ptr _) (addr SYM))` for a register-homed unsigned
+  ## scalar SYM of exactly `n` bytes, its home register — the copyMem-temporary
+  ## shape the planner promoted (issue #228); else `(NoSymId, NoReg)`.
+  var a = arg
+  while a.kind == TagLit and a.exprKind in {ConvC, CastC}:
+    inc a; skip a                # type child → operand
+  if a.kind != TagLit or a.exprKind != AddrC: return (NoSymId, NoReg)
+  inc a                          # the lvalue
+  if a.kind != Symbol: return (NoSymId, NoReg)
+  let loc = g.plan.locationOfSym(a.symId, cursorToPosition(g.buf[], a))
+  if loc.kind == InReg and loc.typ.kind == AUInt and loc.typ.size == int(n):
+    (a.symId, loc.r)
+  else:
+    (NoSymId, NoReg)
+
 proc emitMemIntrin*(g: var CodeGen; argCurs: seq[Cursor]; builtin: string;
                     locOps = 0) =
   ## Value-core `mem*` intrinsic: allocCall placed the 3 args in rdi/rsi/rdx (a
@@ -563,13 +579,27 @@ proc emitMemIntrin*(g: var CodeGen; argCurs: seq[Cursor]; builtin: string;
       unroll = true
       nUnroll = n
   let nArgs = if unroll: 2 else: min(3, argCurs.len)
+  # copyMem-temporary forwarding (issue #228): a dest/src operand that is the
+  # address of a promoted register local transfers register↔memory directly,
+  # with no stack round-trip through the local's slot.
+  var dstSym = NoSymId; var dstReg = NoReg
+  var srcSym = NoSymId; var srcReg = NoReg
+  if unroll and nUnroll > 0 and argCurs.len >= 2:
+    (dstSym, dstReg) = g.memRegLocal(argCurs[0], nUnroll)
+    (srcSym, srcReg) = g.memRegLocal(argCurs[1], nUnroll)
+  let forward = dstSym != NoSymId or srcSym != NoSymId
   # Each argument register is SEALED once it holds its value: the next
   # argument may need a scratch register of its own (`&p[i]` stages the index),
   # and an unsealed rdi is as good a pick as any — which overwrote the
   # destination pointer with the index, the first time an operand was more than
   # a leaf (shoggoth's `(memcpy …)` for a copy loop).
   var placed: set[Reg] = {}
+  if dstSym != NoSymId: (g.rb.sealAccum dstReg; placed.incl dstReg)
+  if srcSym != NoSymId: (g.rb.sealAccum srcReg; placed.incl srcReg)
   for idx in 0 ..< nArgs:
+    if forward and ((idx == 0 and dstSym != NoSymId) or
+                    (idx == 1 and srcSym != NoSymId)):
+      continue                   # forwarded below, register↔memory directly
     var aD = regLoc(g.md.intArgRegs[idx], s)
     g.releaseArgDest(aD.r, (if argCurs[idx].kind == Symbol: argCurs[idx].symId else: NoSymId))
     if idx < locOps and not (argCurs[idx].kind == TagLit and argCurs[idx].exprKind == HaddrC):
@@ -582,11 +612,27 @@ proc emitMemIntrin*(g: var CodeGen; argCurs: seq[Cursor]; builtin: string;
   # rdi (dest ptr) and rax (result/byte) are used RAW by the inline loop; a call-free
   # local the allocator homed in one of them leaves a stale typed name that `emReg`
   # would emit. Kill it so the loop sees raw registers (rsi/rdx/rcx get fresh temps).
-  g.releaseStaleName(RDI); g.releaseStaleName(RAX)
+  # A forwarded dest local keeps its binding even when it sits in rdi.
+  if dstSym == NoSymId: g.releaseStaleName(RDI)
+  g.releaseStaleName(RAX)
   if unroll:
-    if nUnroll > 0:
+    if forward:
+      if dstSym != NoSymId and srcSym != NoSymId:
+        if dstReg != srcReg: g.movReg(dstReg, srcReg)
+      elif dstSym != NoSymId:
+        if nUnroll == 8: g.emLoadQword(dstReg, RSI)
+        else: g.loadPartialThroughPtr(dstReg, RSI, 0, int(nUnroll))
+      else:
+        if nUnroll == 8: g.emStoreQwordThru(RDI, srcReg)
+        else: g.storePartialThroughPtr(RDI, srcReg, 0, int(nUnroll))
+      # The result is the dest pointer; a forwarded register dest has none
+      # (the planner only promotes statement copies, whose result is dead).
+      g.movReg(RAX, if dstSym != NoSymId: dstReg else: RDI)
+    elif nUnroll > 0:
       g.copyAggr(RDI, RSI, int(nUnroll), RAX)
-    g.movReg(RAX, RDI)
+      g.movReg(RAX, RDI)
+    else:
+      g.movReg(RAX, RDI)
   else:
     g.bindTemp(RSI, s); g.bindTemp(RDX, s); g.bindTemp(RCX, s)
     g.genMemIntrinBody(builtin)

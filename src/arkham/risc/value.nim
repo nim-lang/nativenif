@@ -666,6 +666,22 @@ proc foldRhs3(g: var CodeGen; op: RiscInst; dest, rn: Reg; rhsLoc: Location; rhs
 
 # ── calls ────────────────────────────────────────────────────────────────────
 
+proc memRegLocal(g: var CodeGen; arg: Cursor; n: int64): (SymId, Reg) =
+  ## If `arg` is `(conv|cast (ptr _) (addr SYM))` for a register-homed unsigned
+  ## scalar SYM of exactly `n` bytes, its home register — the copyMem-temporary
+  ## shape the planner promoted (issue #228); else `(NoSymId, NoReg)`.
+  var a = arg
+  while a.kind == TagLit and a.exprKind in {ConvC, CastC}:
+    inc a; skip a                # type child → operand
+  if a.kind != TagLit or a.exprKind != AddrC: return (NoSymId, NoReg)
+  inc a                          # the lvalue
+  if a.kind != Symbol: return (NoSymId, NoReg)
+  let loc = g.plan.locationOfSym(a.symId, cursorToPosition(g.buf[], a))
+  if loc.kind == InReg and loc.typ.kind == AUInt and loc.typ.size == int(n):
+    (a.symId, loc.r)
+  else:
+    (NoSymId, NoReg)
+
 proc emitMemIntrin*(g: var CodeGen; argCurs: seq[Cursor]; builtin: string;
                     locOps = 0) =
   ## Inline `mem*` copy. The allocator placed the 3 args in x0/x1/x2 (a normal
@@ -680,8 +696,22 @@ proc emitMemIntrin*(g: var CodeGen; argCurs: seq[Cursor]; builtin: string;
       unroll = true
       nUnroll = n
   let nArgs = if unroll: 2 else: min(3, argCurs.len)
+  # copyMem-temporary forwarding (issue #228): a dest/src operand that is the
+  # address of a promoted register local transfers register↔memory directly,
+  # with no stack round-trip through the local's slot.
+  var dstSym = NoSymId; var dstReg = NoReg
+  var srcSym = NoSymId; var srcReg = NoReg
+  if unroll and nUnroll > 0 and argCurs.len >= 2:
+    (dstSym, dstReg) = g.memRegLocal(argCurs[0], nUnroll)
+    (srcSym, srcReg) = g.memRegLocal(argCurs[1], nUnroll)
+  let forward = dstSym != NoSymId or srcSym != NoSymId
   var placed: set[Reg] = {}
+  if dstSym != NoSymId: (g.rb.sealAccum dstReg; placed.incl dstReg)
+  if srcSym != NoSymId: (g.rb.sealAccum srcReg; placed.incl srcReg)
   for idx in 0 ..< nArgs:
+    if forward and ((idx == 0 and dstSym != NoSymId) or
+                    (idx == 1 and srcSym != NoSymId)):
+      continue                   # forwarded below, register↔memory directly
     let aSym = if argCurs[idx].kind == Symbol: argCurs[idx].symId else: NoSymId
     g.releaseArgDest(g.md.intArgRegs[idx], aSym)         # a dead local's name, if any
     if g.isWideExpr(argCurs[idx]):
@@ -722,8 +752,28 @@ proc emitMemIntrin*(g: var CodeGen; argCurs: seq[Cursor]; builtin: string;
   # allocator may have homed a call-free local in one; it is dead at this call (the
   # intrinsic IS a call position), but its binding is not, and `emReg` would spell
   # the scratch under its name.
-  for i in 0 ..< g.md.memIntrinScratch.len: g.releaseStaleName(g.md.memIntrinScratch[i])
+  for i in 0 ..< g.md.memIntrinScratch.len:
+    let sr = g.md.memIntrinScratch[i]
+    if sr != dstReg and sr != srcReg:      # a forwarded local keeps its binding
+      g.releaseStaleName(sr)
   if unroll:
+    if forward:
+      if dstSym != NoSymId and srcSym != NoSymId:
+        if dstReg != srcReg: g.movReg(dstReg, srcReg)
+      elif dstSym != NoSymId:
+        if nUnroll == wordSize():
+          g.ab.tree MovA64: (g.emReg dstReg; g.emWordThroughPtr(src, 0))
+        else:
+          g.ab.tree MovA64: (g.emReg dstReg; g.emScalarAtOff(src, 0, int(nUnroll)))
+      else:
+        if nUnroll == wordSize():
+          g.ab.tree MovA64: (g.emWordThroughPtr(dst, 0); g.emReg srcReg)
+        else:
+          g.ab.tree MovA64: (g.emScalarAtOff(dst, 0, int(nUnroll)); g.emReg srcReg)
+      # The result is the dest pointer; a forwarded register dest has none
+      # (the planner only promotes statement copies, whose result is dead).
+      g.movReg(g.md.intRetReg, if dstSym != NoSymId: dstReg else: dst)
+      return
     if nUnroll > 0:
       g.copyAggr(dst, src, int(nUnroll), i)
     g.movReg(g.md.intRetReg, dst)

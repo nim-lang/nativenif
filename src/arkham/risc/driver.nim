@@ -53,6 +53,7 @@ proc genProc(g: var CodeGen; info: ProcInfo) =
     g.cleanSigProcs = cleanSigProcs(g.prog)
     g.noReturnProcs = noReturnProcs(g.prog)
     g.prog.memIntrinsics = memIntrinsicProcs(g.prog)
+    g.memCallProcs = memCallProcs(g.prog)
     g.cleanSigComputed = true
   let an = analyseProc(g.buf[], info.decl, g.tvarNames,
                        cleanCallees = g.cleanSigProcs,
@@ -111,7 +112,8 @@ proc genProc(g: var CodeGen; info: ProcInfo) =
   # `g.md`, not a constant: this emitter serves AArch64 AND Cortex-M, and handing
   # the allocator the wrong register file is not a compile error — it silently
   # assigns registers the target does not have.
-  g.plan = allocateProc(g.buf[], info.decl, an, g.prog, g.md, g.md, g.typeCtx, preseal)
+  g.plan = allocateProc(g.buf[], info.decl, an, g.prog, g.md, g.md, g.typeCtx, preseal,
+                        memCalls = g.memCallProcs)
   if g.retIndirect:
     g.indirectReg = indirectHome
     g.plan.usedCallee.incl indirectHome

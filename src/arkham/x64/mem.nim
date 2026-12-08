@@ -399,6 +399,10 @@ proc emLoadQwordAt*(g: var CodeGen; dest, base, idx: Reg) =
 proc emStoreQword*(g: var CodeGen; base, idx, src: Reg) =
   g.ab.tree MovX64: (g.emQwordAt(base, idx); g.emReg src)
 
+proc emStoreQwordThru*(g: var CodeGen; base, src: Reg) =
+  ## `[base]` ← `src`, the quadword-through-ptr store twin of `emLoadQword`.
+  g.ab.tree MovX64: (g.emQwordThru(base); g.emReg src)
+
 proc emBroadcastByte*(g: var CodeGen; dest, src, scratch: Reg) =
   ## `dest` ← the low byte of `src` replicated into all eight lanes, so one quadword
   ## store paints eight bytes. Doubling by shift+or rather than
