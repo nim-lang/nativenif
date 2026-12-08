@@ -1970,7 +1970,8 @@ proc fieldType*(p: var Program; objType: Cursor; field: SymId): Cursor =
     baseType = oc                             # base / inheritance (a type, or `.`)
     hasBase = oc.kind != DotToken
     skip oc
-    if findFieldType(oc, field, result): return
+    var ft = default(Cursor)
+    if findFieldType(oc, field, ft): return ft
   if hasBase:                                 # not here → look in the inherited base
     return fieldType(p, resolveType(p, baseType), field)
   raiseAssert "arkham: field '" & symString(p.pool, field) & "' not found"
