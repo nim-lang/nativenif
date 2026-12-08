@@ -2801,13 +2801,6 @@ const cortexMUnsupported: seq[string] = @[
   # and its labels (planetis-m/nimony-bugs-llms#233): two labels that differ only
   # in the high word are taken (exit 242, not 42).
   "case_suffixed_labels",
-  # An object CONSTANT with an `i64` after a narrower field: arkham's constant
-  # layout (`constToBytes`/`aggrLayout`) aligns the `i64` to 8 — AAPCS32's
-  # rule — while nifasm's `asmAlignOf` caps a 64-bit scalar at the 4-byte word,
-  # so the field read lands 4 bytes early. Any such object shows it (a plain
-  # `(object (fld a (bool)) (fld x (i 64)))` reads 0, not 42); this fixture is
-  # here for its variant-in-variant field lookup, which x64/A64 check.
-  "const_nested_variant_field",
 ] & (if popcountThumbM: @[] else: @["popcount_intrinsic"])
 
 proc arkhamCortexM64Tests() =
