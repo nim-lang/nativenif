@@ -4,7 +4,7 @@
   (object .
    (fld :k.0 . (i 64))
    (fld :v.0 . (i 64))))
- (gvar :ninf.0 . (f 64) (neginf))
+ (gvar :ninf.0 . (f 32) (neginf))
  (gvar :pv.0 . P.0
   (conv P.0
    (oconstr P.0
@@ -25,7 +25,7 @@
   (stmts
    (var :r.0 . (i 64) (add (i 64) (dot pv.0 k.0 0) (dot pv.0 v.0 0)))
    (if
-    (elif (lt ninf.0 -1.0e300)
+    (elif (lt ninf.0 -1.0e30)
      (stmts .))
     (else
      (stmts (asgn r.0 0))))
