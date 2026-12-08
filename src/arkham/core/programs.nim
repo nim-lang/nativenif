@@ -334,6 +334,8 @@ const LinuxSyscalls* = {
   "readlink":   (89,  -1),
   "readlinkat": (267, 78),
   "symlinkat":  (266, 36),
+  # std/posix's libc-free `link` (`createHardlink`): asm-generic has no `link`.
+  "linkat":     (265, 37),
   # std/terminal's isatty → ioctl(fd, TCGETS). Same number on both arches.
   "ioctl":      (16,  29),
   # Threads (`std/rawthreads`). `gettid` is the thread's own kernel id — libc has
@@ -472,6 +474,7 @@ const FreeBsdSyscalls* = {
   "readlink":    58,
   "readlinkat":  500,
   "symlinkat":   502,
+  "linkat":      495,
   "ioctl":       54,
   "thr_self":    432,
   "thr_new":     455,
