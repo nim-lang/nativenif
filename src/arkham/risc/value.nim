@@ -4656,9 +4656,22 @@ proc emitInstr*(g: var CodeGen; c: Cursor; dest: var Location) =
     var i = 0
     for a in argCurs:
       if i >= row.evaluatedOperands: break     # trailing memory-order knobs
+      # A three-address unary row whose result register IS operand 0's home
+      # (the `x = bswap(x)` shape): evaluate operand 0 straight into the
+      # result instead of staging it through a temp — the value is already
+      # there, and these lowerings read src while writing res.
+      let operandHome =
+        if a.kind == Symbol:
+          g.plan.locationOfSym(a.symId, cursorToPosition(g.buf[], a))
+        else: noLoc
+      let aliasDest = i == 0 and res.kind == InReg and not res.isTemp and
+                      tgt.op in {RevOp, BswapOp, RbitOp, CtzOp, ClzOp, PopcountOp} and
+                      operandHome.kind == InReg and operandHome.r == res.r
       # No immediate atomics on a64 (the LL/SC loops have no spare scratch to
       # materialize one — the allocator's atomicValueMayBeImm was x86-only).
-      var d = g.takeInstrReg(g.exprSlot(a), tgt.op.isAtomic)
+      var d =
+        if aliasDest: res
+        else: g.takeInstrReg(g.exprSlot(a), tgt.op.isAtomic)
       g.emitValue(a, d)
       g.plan.planAtEmitTime(cursorToPosition(g.buf[], a), d)
       ops.add d

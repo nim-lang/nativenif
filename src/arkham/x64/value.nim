@@ -5132,8 +5132,21 @@ proc emitInstr*(g: var CodeGen; c: Cursor; dest: var Location) =
     var i = 0
     for a in argCurs:
       if i >= row.evaluatedOperands: break      # trailing memory-order knobs: never evaluated
+      # An in-place row whose result register IS operand 0's home (the
+      # `x = bswap(x)` shape): evaluate operand 0 straight into the result
+      # instead of staging it through a temp and seeding back — the value is
+      # already there, and single-operand rows clobber nothing else.
+      let operandHome =
+        if a.kind == Symbol:
+          g.plan.locationOfSym(a.symId, cursorToPosition(g.buf[], a))
+        else: noLoc
+      let aliasDest = i == 0 and inPlace and res.kind == InReg and
+                      not res.isTemp and operandHome.kind == InReg and
+                      operandHome.r == res.r
       var d =
-        if (row.tie >= 0 and i != row.tie) or atomicValueMayBeImm(tgt.op, i):
+        if aliasDest:
+          res
+        elif (row.tie >= 0 and i != row.tie) or atomicValueMayBeImm(tgt.op, i):
           regOrImm(g.exprSlot(a))
         else:
           g.instrOperandInPlace(a, written)
