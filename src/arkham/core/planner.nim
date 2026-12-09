@@ -1612,13 +1612,14 @@ proc collectOperandSyms(n0: Cursor; into: var HashSet[SymId]) =
 
 func peelMemAddrArg(b: Builder; c: Cursor): (Cursor, int) =
   ## `(conv|cast (ptr _) (addr L))` → `(L, the addr node's position)`; anything
-  ## else → `(default Cursor, 0)`. The operand cursor (not its symbol) is
-  ## returned because `symId` is a side-effecting reader under nimony: the
-  ## proc caller extracts it.
+  ## else → `(c, -1)`. The operand cursor (not its symbol) is returned because
+  ## `symId` is a side-effecting reader under nimony: the proc caller extracts
+  ## it. The -1 position (never a default cursor, whose buffer is nil) is the
+  ## no-match signal.
   var a = c
   while a.kind == TagLit and a.exprKind in {ConvC, CastC}:
     inc a; skip a                # type child → operand
-  if a.kind != TagLit or a.exprKind != AddrC: return (default Cursor, 0)
+  if a.kind != TagLit or a.exprKind != AddrC: return (c, -1)
   let apos = cursorToPosition(b.buf[], a)
   inc a                          # the lvalue
   (a, apos)
@@ -1648,7 +1649,7 @@ proc scanMemAddr(b: var Builder; s: var MemScan; n0: Cursor;
         if ok and cnt >= 1 and cnt <= 64:
           for k in 0 .. 1:
             let (operand, apos) = peelMemAddrArg(b, args[k])
-            if operand.kind == Symbol:
+            if apos >= 0 and operand.kind == Symbol:
               s.qualifying[apos] = cnt
   if n.exprKind == AddrC:
     let apos = b.posOf(n)

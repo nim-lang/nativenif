@@ -666,21 +666,22 @@ proc foldRhs3(g: var CodeGen; op: RiscInst; dest, rn: Reg; rhsLoc: Location; rhs
 
 # ── calls ────────────────────────────────────────────────────────────────────
 
-func memRegOperand(arg: Cursor; acceptBare = false): Cursor =
+func memRegOperand(arg: Cursor; acceptBare = false): (Cursor, bool) =
   ## The symbol cursor a memcpy operand names: `(addr SYM)`/`(haddr SYM)`
   ## peeled through pointer casts, or (with `acceptBare`, for a block-memory
-  ## row's location operand) a bare SYM; a nil cursor otherwise. Pure cursor
-  ## walk — `symId` extraction under nimony is effectful, so the proc caller
+  ## row's location operand) a bare SYM; `matched` false otherwise (never a
+  ## default cursor, whose buffer is nil). Pure cursor walk — `symId`
+  ## extraction under nimony is effectful, so the proc caller
   ## (`memRegLocal`) does it.
-  result = default(Cursor)
+  result = (arg, false)
   var a = arg
   while a.kind == TagLit and a.exprKind in {ConvC, CastC}:
     inc a; skip a                # type child → operand
   if a.kind == TagLit and a.exprKind in {AddrC, HaddrC}:
     inc a                        # the lvalue
-    result = a
+    result = (a, true)
   elif a.kind == Symbol and acceptBare:
-    result = a
+    result = (a, true)
 
 proc memRegLocal(g: var CodeGen; arg: Cursor; n: int64;
                  acceptBare = false): (SymId, Reg) =
@@ -688,8 +689,8 @@ proc memRegLocal(g: var CodeGen; arg: Cursor; n: int64;
   ## its home register; else `(NoSymId, NoReg)`. This is the copyMem-temporary
   ## shape (issue #228): the planner promoted the call form, and an instr
   ## row's location operands were never address-taken to begin with.
-  let a = memRegOperand(arg, acceptBare)
-  if a.kind != Symbol: return (NoSymId, NoReg)
+  let (a, matched) = memRegOperand(arg, acceptBare)
+  if not matched or a.kind != Symbol: return (NoSymId, NoReg)
   let loc = g.plan.locationOfSym(a.symId, cursorToPosition(g.buf[], a))
   if loc.kind == InReg and loc.typ.kind == AUInt and loc.typ.size == int(n):
     (a.symId, loc.r)
@@ -3522,9 +3523,11 @@ proc emitMemInstr*(g: var CodeGen; c: Cursor; op: IntrinsicOp; dest: var Locatio
         else:
           g.ab.tree MovA64: (g.emScalarAtOff(p, 0, n); g.emReg srcReg)
         g.dropBridge p
-    elif d.kind == InReg and n == d.typ.size and g.exprSlot(l1).size != n:
-      # The source element is narrower than the copy: `genStore` would load
-      # only the element, so load the `n` bytes through its address instead.
+    elif d.kind == InReg and n == d.typ.size and
+        (g.exprSlot(l1).size != n or g.exprSlot(l1).kind == AMem):
+      # The source is narrower than the copy, or an aggregate location whose
+      # typed load `genStore` would spell with the location's own type: load
+      # the `n` bytes through its address with the dest's width instead.
       g.bridgeStep("a register-dest copy", bdTwoInRegs)
       let p = g.takeBridge(addrSlot(), avoid = d.r)
       g.memAddrInto(l1, p)
