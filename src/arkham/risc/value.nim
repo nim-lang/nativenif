@@ -666,22 +666,21 @@ proc foldRhs3(g: var CodeGen; op: RiscInst; dest, rn: Reg; rhsLoc: Location; rhs
 
 # ── calls ────────────────────────────────────────────────────────────────────
 
-func memRegOperand(arg: Cursor; acceptBare = false): (Cursor, bool) =
+func memRegOperand(arg: Cursor; acceptBare = false): Cursor =
   ## The symbol cursor a memcpy operand names: `(addr SYM)`/`(haddr SYM)`
   ## peeled through pointer casts, or (with `acceptBare`, for a block-memory
-  ## row's location operand) a bare SYM; `matched` false otherwise (never a
-  ## default cursor, whose buffer is nil). Pure cursor walk — `symId`
-  ## extraction under nimony is effectful, so the proc caller
-  ## (`memRegLocal`) does it.
-  result = (arg, false)
+  ## row's location operand) a bare SYM; a nil cursor (`cursorIsNil`) otherwise.
+  ## Pure cursor walk — `symId` extraction under nimony is effectful, so the
+  ## proc caller (`memRegLocal`) does it.
+  result = default(Cursor)
   var a = arg
   while a.kind == TagLit and a.exprKind in {ConvC, CastC}:
     inc a; skip a                # type child → operand
   if a.kind == TagLit and a.exprKind in {AddrC, HaddrC}:
     inc a                        # the lvalue
-    result = (a, true)
+    result = a
   elif a.kind == Symbol and acceptBare:
-    result = (a, true)
+    result = a
 
 proc memRegLocal(g: var CodeGen; arg: Cursor; n: int64;
                  acceptBare = false): (SymId, Reg) =
@@ -689,8 +688,8 @@ proc memRegLocal(g: var CodeGen; arg: Cursor; n: int64;
   ## its home register; else `(NoSymId, NoReg)`. This is the copyMem-temporary
   ## shape (issue #228): the planner promoted the call form, and an instr
   ## row's location operands were never address-taken to begin with.
-  let (a, matched) = memRegOperand(arg, acceptBare)
-  if not matched or a.kind != Symbol: return (NoSymId, NoReg)
+  let a = memRegOperand(arg, acceptBare)
+  if cursorIsNil(a) or a.kind != Symbol: return (NoSymId, NoReg)
   let loc = g.plan.locationOfSym(a.symId, cursorToPosition(g.buf[], a))
   if loc.kind == InReg and loc.typ.kind == AUInt and loc.typ.size == int(n):
     (a.symId, loc.r)
