@@ -1610,16 +1610,18 @@ proc collectOperandSyms(n0: Cursor; into: var HashSet[SymId]) =
     collectOperandSyms(n, into)
     skip n
 
-proc peelMemAddrArg(b: Builder; c: Cursor): (SymId, int) =
-  ## `(conv|cast (ptr _) (addr SYM))` → `(SYM, the addr node's position)`;
-  ## anything else → `(NoSymId, 0)`.
+func peelMemAddrArg(b: Builder; c: Cursor): (Cursor, int) =
+  ## `(conv|cast (ptr _) (addr L))` → `(L, the addr node's position)`; anything
+  ## else → `(default Cursor, 0)`. The operand cursor (not its symbol) is
+  ## returned because `symId` is a side-effecting reader under nimony: the
+  ## proc caller extracts it.
   var a = c
   while a.kind == TagLit and a.exprKind in {ConvC, CastC}:
     inc a; skip a                # type child → operand
-  if a.kind != TagLit or a.exprKind != AddrC: return (NoSymId, 0)
-  let apos = b.posOf(a)
+  if a.kind != TagLit or a.exprKind != AddrC: return (default Cursor, 0)
+  let apos = cursorToPosition(b.buf[], a)
   inc a                          # the lvalue
-  if a.kind == Symbol: (a.symId, apos) else: (NoSymId, apos)
+  (a, apos)
 
 proc scanMemAddr(b: var Builder; s: var MemScan; n0: Cursor;
                  memCalls: HashSet[SymId]) =
@@ -1645,8 +1647,9 @@ proc scanMemAddr(b: var Builder; s: var MemScan; n0: Cursor;
         let (ok, cnt) = constFold(b.prog[], args[2])
         if ok and cnt >= 1 and cnt <= 64:
           for k in 0 .. 1:
-            let (sym, apos) = peelMemAddrArg(b, args[k])
-            if sym != NoSymId: s.qualifying[apos] = cnt
+            let (operand, apos) = peelMemAddrArg(b, args[k])
+            if operand.kind == Symbol:
+              s.qualifying[apos] = cnt
   if n.exprKind == AddrC:
     let apos = b.posOf(n)
     var operand = n; inc operand

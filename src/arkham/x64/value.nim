@@ -546,21 +546,29 @@ proc binFold(g: var CodeGen; op: X64Inst; dest: Reg; loc: Location; opCur: Curso
   else:
     g.binMemLval(op, dest, opCur)
 
-proc memRegLocal(g: var CodeGen; arg: Cursor; n: int64;
-                 acceptBare = false): (SymId, Reg) =
-  ## If `arg` names a register-homed unsigned scalar SYM of exactly `n` bytes
-  ## — `(conv|cast (ptr _) (addr SYM))`, an instr row's `(haddr SYM)`, or (with
-  ## `acceptBare`, for a block-memory row's location operand) a bare SYM —
-  ## its home register; else `(NoSymId, NoReg)`. This is the copyMem-temporary
-  ## shape (issue #228): the planner promoted the call form, and an instr
-  ## row's location operands were never address-taken to begin with.
+func memRegOperand(arg: Cursor; acceptBare = false): Cursor =
+  ## The symbol cursor a memcpy operand names: `(addr SYM)`/`(haddr SYM)`
+  ## peeled through pointer casts, or (with `acceptBare`, for a block-memory
+  ## row's location operand) a bare SYM; a nil cursor otherwise. Pure cursor
+  ## walk — `symId` extraction under nimony is effectful, so the proc caller
+  ## (`memRegLocal`) does it.
+  result = default(Cursor)
   var a = arg
   while a.kind == TagLit and a.exprKind in {ConvC, CastC}:
     inc a; skip a                # type child → operand
   if a.kind == TagLit and a.exprKind in {AddrC, HaddrC}:
     inc a                        # the lvalue
-  elif a.kind != Symbol or not acceptBare:
-    return (NoSymId, NoReg)
+    result = a
+  elif a.kind == Symbol and acceptBare:
+    result = a
+
+proc memRegLocal(g: var CodeGen; arg: Cursor; n: int64;
+                 acceptBare = false): (SymId, Reg) =
+  ## If `arg` names a register-homed unsigned scalar SYM of exactly `n` bytes,
+  ## its home register; else `(NoSymId, NoReg)`. This is the copyMem-temporary
+  ## shape (issue #228): the planner promoted the call form, and an instr
+  ## row's location operands were never address-taken to begin with.
+  let a = memRegOperand(arg, acceptBare)
   if a.kind != Symbol: return (NoSymId, NoReg)
   let loc = g.plan.locationOfSym(a.symId, cursorToPosition(g.buf[], a))
   if loc.kind == InReg and loc.typ.kind == AUInt and loc.typ.size == int(n):
