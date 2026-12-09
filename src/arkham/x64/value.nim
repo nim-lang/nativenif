@@ -546,15 +546,21 @@ proc binFold(g: var CodeGen; op: X64Inst; dest: Reg; loc: Location; opCur: Curso
   else:
     g.binMemLval(op, dest, opCur)
 
-proc memRegLocal(g: var CodeGen; arg: Cursor; n: int64): (SymId, Reg) =
-  ## If `arg` is `(conv|cast (ptr _) (addr SYM))` for a register-homed unsigned
-  ## scalar SYM of exactly `n` bytes, its home register — the copyMem-temporary
-  ## shape the planner promoted (issue #228); else `(NoSymId, NoReg)`.
+proc memRegLocal(g: var CodeGen; arg: Cursor; n: int64;
+                 acceptBare = false): (SymId, Reg) =
+  ## If `arg` names a register-homed unsigned scalar SYM of exactly `n` bytes
+  ## — `(conv|cast (ptr _) (addr SYM))`, an instr row's `(haddr SYM)`, or (with
+  ## `acceptBare`, for a block-memory row's location operand) a bare SYM —
+  ## its home register; else `(NoSymId, NoReg)`. This is the copyMem-temporary
+  ## shape (issue #228): the planner promoted the call form, and an instr
+  ## row's location operands were never address-taken to begin with.
   var a = arg
   while a.kind == TagLit and a.exprKind in {ConvC, CastC}:
     inc a; skip a                # type child → operand
-  if a.kind != TagLit or a.exprKind != AddrC: return (NoSymId, NoReg)
-  inc a                          # the lvalue
+  if a.kind == TagLit and a.exprKind in {AddrC, HaddrC}:
+    inc a                        # the lvalue
+  elif a.kind != Symbol or not acceptBare:
+    return (NoSymId, NoReg)
   if a.kind != Symbol: return (NoSymId, NoReg)
   let loc = g.plan.locationOfSym(a.symId, cursorToPosition(g.buf[], a))
   if loc.kind == InReg and loc.typ.kind == AUInt and loc.typ.size == int(n):
@@ -585,8 +591,8 @@ proc emitMemIntrin*(g: var CodeGen; argCurs: seq[Cursor]; builtin: string;
   var dstSym = NoSymId; var dstReg = NoReg
   var srcSym = NoSymId; var srcReg = NoReg
   if unroll and nUnroll > 0 and argCurs.len >= 2:
-    (dstSym, dstReg) = g.memRegLocal(argCurs[0], nUnroll)
-    (srcSym, srcReg) = g.memRegLocal(argCurs[1], nUnroll)
+    (dstSym, dstReg) = g.memRegLocal(argCurs[0], nUnroll, acceptBare = locOps > 0)
+    (srcSym, srcReg) = g.memRegLocal(argCurs[1], nUnroll, acceptBare = locOps > 1)
   let forward = dstSym != NoSymId or srcSym != NoSymId
   # Each argument register is SEALED once it holds its value: the next
   # argument may need a scratch register of its own (`&p[i]` stages the index),
@@ -4687,14 +4693,50 @@ proc emitMemInstr*(g: var CodeGen; c: Cursor; op: IntrinsicOp; dest: var Locatio
       g.giveBack p
   of CopyMemOp:
     let d = g.memLvalDest(l0)
-    if n == slot.size and (scalar or slot.kind == AMem):
+    # A register-resident scalar source stores its register directly; the
+    # assignment path below would read it through its own value as a pointer
+    # (the copyMem-temporary shape, issue #228).
+    let (srcSym, srcReg) =
+      if l1.kind == Symbol: g.memRegLocal(l1, n.int64, acceptBare = true)
+      else: (NoSymId, NoReg)
+    if srcSym != NoSymId and d.kind != InRegPair and
+        (d.kind != InReg or n == d.typ.size):
+      if d.kind == InReg:
+        if d.r != srcReg: g.movReg(d.r, srcReg)
+      else:
+        g.bridgeStep("a register-source copy", bdTwoInRegs)
+        let p = g.pickStagingSealed("a register-source copy address",
+                                    AddrSlot, avoid = srcReg)
+        g.memAddrInto(l0, p)
+        if n == 8: g.emStoreQwordThru(p, srcReg)
+        else: g.storePartialThroughPtr(p, srcReg, 0, n)
+        g.giveBack p
+    elif d.kind == InReg and n == d.typ.size and g.exprSlot(l1).size != n:
+      # The source element is narrower than the copy: `genStore` would load
+      # only the element, so load the `n` bytes through its address instead.
+      g.bridgeStep("a register-dest copy", bdTwoInRegs)
+      let p = g.pickStagingSealed("a register-dest copy address",
+                                  AddrSlot, avoid = d.r)
+      g.memAddrInto(l1, p)
+      if n == 8: g.emLoadQword(d.r, p)
+      else: g.loadPartialThroughPtr(d.r, p, 0, n)
+      g.giveBack p
+    elif n == slot.size and (scalar or slot.kind == AMem):
       g.genStore(l1, d)                         # `D = S`, the assignment
     elif scalar and n < slot.size and d.kind == InReg:
       g.bridgeStep("a partial copy", bdTwoInRegs)
       let t = g.pickStagingSealed("a partial-copy value", ScalarSlot)
       var tv = regLoc(t, ScalarSlot)
-      g.emitValue(l1, tv)
-      if tv.kind == InReg and tv.r != t: g.movReg(t, tv.r)
+      if g.exprSlot(l1).size != n:
+        let p = g.pickStagingSealed("a partial-copy address",
+                                    AddrSlot, avoid = t)
+        g.memAddrInto(l1, p)
+        if n == 8: g.emLoadQword(t, p)
+        else: g.loadPartialThroughPtr(t, p, 0, n)
+        g.giveBack p
+      else:
+        g.emitValue(l1, tv)
+        if tv.kind == InReg and tv.r != t: g.movReg(t, tv.r)
       let m = g.pickStagingSealed("a partial-copy mask", ScalarSlot, avoid = t)
       g.movImm(m, lowMask(n))
       g.binReg(AndX64, t, m)
