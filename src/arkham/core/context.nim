@@ -419,10 +419,6 @@ type
     noReturnProcs*: HashSet[SymId]           ## pool ids of called `(attr "noreturn")` procs;
                                              ## a call to one is not a liveness call point.
                                              ## Computed once, alongside `cleanSigProcs`.
-    memCallProcs*: HashSet[SymId]            ## pool ids of called procs lowering inline
-                                             ## as C `memcpy`; the planner's
-                                             ## copyMem-temporary promotion keys on it.
-                                             ## Computed once, alongside `cleanSigProcs`.
     cleanSigComputed*: bool
     savedHomes*: Table[int, Location]        ## value-core pure path: a deref/at/pat base or
                                              ## index left in its stack home by the allocator is

@@ -1590,41 +1590,13 @@ proc settleFloatBorrows(b: var Builder; procDecl: Cursor) =
 
 type
   MemScan = object
-    ## Facts for the copyMem-temporary promotion scan (`memCopyLocals`):
-    ## every `(addr sym)` use position per symbol, the qualifying memcpy
-    ## positions → copy size, each local's declared slot, and every bare-local
-    ## location operand of a `copyMemIns` row with its byte count (-1 when
-    ## runtime or absent).
-    addrUses: Table[SymId, HashSet[int]]
-    qualifying: Table[int, int64]
+    ## Facts for the `copyMemIns` force-slot scan (`memForcedSlots`): each
+    ## local's declared slot, and every bare-local location operand of a
+    ## `copyMemIns` row with its byte count (-1 runtime, -2 absent/default).
     declSlots: Table[SymId, AsmSlot]
     instrLocCounts: Table[SymId, seq[int64]]
 
-proc collectOperandSyms(n0: Cursor; into: var HashSet[SymId]) =
-  var n = n0
-  if n.kind == Symbol:
-    into.incl n.symId
-    return
-  if n.kind != TagLit: return
-  n.loopInto:
-    collectOperandSyms(n, into)
-    skip n
-
-func peelMemAddrArg(b: Builder; c: Cursor): (Cursor, int) =
-  ## `(conv|cast (ptr _) (addr L))` → `(L, the addr node's position)`; anything
-  ## else → a nil cursor (`cursorIsNil`) with position 0. The operand cursor
-  ## (not its symbol) is returned because `symId` is a side-effecting reader
-  ## under nimony: the proc caller extracts it.
-  var a = c
-  while a.kind == TagLit and a.exprKind in {ConvC, CastC}:
-    inc a; skip a                # type child → operand
-  if a.kind != TagLit or a.exprKind != AddrC: return (default Cursor, 0)
-  let apos = cursorToPosition(b.buf[], a)
-  inc a                          # the lvalue
-  (a, apos)
-
-proc scanMemAddr(b: var Builder; s: var MemScan; n0: Cursor;
-                 memCalls: HashSet[SymId]) =
+proc scanMemAddr(b: var Builder; s: var MemScan; n0: Cursor) =
   var n = n0
   if n.kind != TagLit: return
   if n.stmtKind == VarS:
@@ -1634,31 +1606,6 @@ proc scanMemAddr(b: var Builder; s: var MemScan; n0: Cursor;
       let nm = cc.symId
       inc cc; skip cc            # pragmas → type
       s.declSlots[nm] = slotOf(b.prog[], cc)
-  if n.stmtKind == CallS:
-    let callee = sub(n)
-    if callee.hasMore and callee.kind == Symbol and callee.symId in memCalls:
-      var args: seq[Cursor] = @[]
-      var cc = n
-      cc.into:
-        skip cc                  # callee → arguments
-        while cc.hasMore:
-          args.add cc; skip cc
-      if args.len >= 3:
-        let (ok, cnt) = constFold(b.prog[], args[2])
-        if ok and cnt >= 1 and cnt <= 64:
-          for k in 0 .. 1:
-            let (operand, apos) = peelMemAddrArg(b, args[k])
-            if not cursorIsNil(operand) and operand.kind == Symbol:
-              s.qualifying[apos] = cnt
-  if n.exprKind == AddrC:
-    let apos = b.posOf(n)
-    var operand = n; inc operand
-    var syms = initHashSet[SymId]()
-    collectOperandSyms(operand, syms)
-    for sym in syms:
-      if not s.addrUses.hasKey(sym):
-        s.addrUses[sym] = initHashSet[int]()
-      s.addrUses.getOrQuit(sym).incl apos
   if n.stmtKind == InstrS or n.exprKind == InstrC:
     # A `copyMemIns` row's bare-local location operands: the emitter forwards
     # them only when the byte count is the local's whole size, so any other
@@ -1670,10 +1617,10 @@ proc scanMemAddr(b: var Builder; s: var MemScan; n0: Cursor;
         b.prog[].instrTarget.hasKey(callee.symId) and
         b.prog[].instrTarget.getOrQuit(callee.symId).op == CopyMemOp:
       let ops = memRowOperands(n)
-      var cnt = -1'i64
+      var cnt = -2'i64           # absent: defaults to the first location's size
       if ops.len >= 3:
         let (ok, v) = constFold(b.prog[], ops[2])
-        if ok: cnt = v
+        cnt = if ok: v else: -1'i64
       for k in 0 ..< min(2, ops.len):
         let loc = memRowLoc(ops[k])
         if loc.kind == Symbol:
@@ -1682,53 +1629,32 @@ proc scanMemAddr(b: var Builder; s: var MemScan; n0: Cursor;
           s.instrLocCounts.getOrQuit(loc.symId).add cnt
   n.loopInto:
     if n.stmtKind != ProcS:        # nested decls are not this proc's locals
-      scanMemAddr(b, s, n, memCalls)
+      scanMemAddr(b, s, n)
     skip n
 
-proc memCopyLocals(b: var Builder; decl: Cursor;
-                   memCalls: HashSet[SymId]):
-    (Table[SymId, int64], HashSet[SymId]) =
-  ## `(promoted, forced)`: locals whose EVERY `(addr sym)` use is a dest/src
-  ## operand of a statement-position `memcpy` call with one compile-time size
-  ## — the `endians.swap64` temporary (issue #228) — mapped to that size,
-  ## provided the local is an unsigned scalar no wider than a word; and locals
-  ## used as a bare `copyMemIns` location with any other (or a runtime) count,
-  ## which must stay in memory because the emitters forward such operands
-  ## only at exactly the local's size. The result of a statement copy is dead,
-  ## so the address never escapes either way; the emitters' unrolled memcpy
-  ## forwards the promoted operands register↔memory directly, which is what
-  ## makes a register home sound here.
-  result = (initTable[SymId, int64](), initHashSet[SymId]())
-  if memCalls.len == 0 or b.md.arch == Avr: return
-  var s = MemScan(addrUses: initTable[SymId, HashSet[int]](),
-                  qualifying: initTable[int, int64](),
-                  declSlots: initTable[SymId, AsmSlot](),
+proc memForcedSlots(b: var Builder; decl: Cursor): HashSet[SymId] =
+  ## Locals used as a bare `copyMemIns` location with a count other than
+  ## their whole size (or a runtime count): the emitters forward such
+  ## operands only at exactly the local's size, so these must stay in memory
+  ## (the assignment/aggregate paths would otherwise read a register local
+  ## through its own value as a pointer). A missing count defaults to the
+  ## first location's size and never forces.
+  result = initHashSet[SymId]()
+  if b.md.arch == Avr: return
+  var s = MemScan(declSlots: initTable[SymId, AsmSlot](),
                   instrLocCounts: initTable[SymId, seq[int64]]())
-  scanMemAddr(b, s, decl, memCalls)
-  for sym, positions in s.addrUses:
-    if sym notin s.declSlots: continue
-    let slot = s.declSlots.getOrQuit(sym)
-    if slot.kind != AUInt or slot.size <= 0 or slot.size > wordSize(): continue
-    var size = -1'i64
-    var ok = positions.len > 0
-    for p in positions:
-      let q = s.qualifying.getOrDefault(p, -1)
-      if q < 0 or (size >= 0 and q != size):
-        ok = false; break
-      size = q
-    if ok and size == slot.size: result[0][sym] = size
+  scanMemAddr(b, s, decl)
   for sym, counts in s.instrLocCounts:
     if sym notin s.declSlots: continue
     let ssize = s.declSlots.getOrQuit(sym).size.int64
     for cnt in counts:
-      if cnt >= 0 and cnt != ssize:
-        result[1].incl sym; break
+      if cnt == -1 or (cnt >= 0 and cnt != ssize):
+        result.incl sym; break
 
 proc allocateProc*(buf: var TokenBuf; procDecl: Cursor; an: ProcAnalysis;
                    prog: var Program; md, entryMd: MachineDesc; tc: TypeCtx;
                    presealed: set[Reg] = {};
-                   nrvo: tuple[sym: SymId; reg: Reg] = (NoSymId, NoReg);
-                   memCalls: HashSet[SymId] = initHashSet[SymId]()): Plan =
+                   nrvo: tuple[sym: SymId; reg: Reg] = (NoSymId, NoReg)): Plan =
   ## Allocate storage for the params and locals of `procDecl` in a SINGLE walk
   ## over the tree (the decl-only pre-pass of the fused value core; expression
   ## temporaries are decided at emission). The model (codegen.c + optimistic
@@ -1768,18 +1694,13 @@ proc allocateProc*(buf: var TokenBuf; procDecl: Cursor; an: ProcAnalysis;
   b.plan.nrvoReg = nrvo.reg
   b.plan.divRegClobbered = an.clobbersDivReg
   b.plan.shiftRegClobbered = an.clobbersShiftReg
-  # copyMem-temporary promotion (issue #228): a local whose address is taken
-  # ONLY as a constant-size memcpy operand keeps a register home instead of
-  # spilling to a stack slot the copies then round-trip through. Clear the
-  # analyser's AddrTaken verdict for exactly those locals in this copy of the
-  # analysis (the driver's own `an` is untouched); the alias set below then
-  # excludes them too, which is sound because their address never escapes —
-  # the emitters forward the qualifying copies register↔memory directly.
+  # copyMemIns row safety (issue #228): a bare local used as a row location
+  # with a count other than its whole size (or a runtime count) must stay in
+  # memory — the emitters forward row operands only at exactly the local's
+  # size. Force the slot in this copy of the analysis (the driver's own `an`
+  # is untouched); the alias set below then includes them as usual.
   block:
-    let (promoted, forced) = memCopyLocals(b, procDecl, memCalls)
-    for name in promoted.keys:
-      if b.an.vars.hasKey(name):
-        b.an.vars.getOrQuit(name).props.excl AddrTaken
+    let forced = memForcedSlots(b, procDecl)
     for name in forced:
       if b.an.vars.hasKey(name):
         b.an.vars.getOrQuit(name).props.incl AddrTaken
