@@ -4664,7 +4664,7 @@ proc emitInstr*(g: var CodeGen; c: Cursor; dest: var Location) =
         if a.kind == Symbol:
           g.plan.locationOfSym(a.symId, cursorToPosition(g.buf[], a))
         else: noLoc
-      let aliasDest = i == 0 and res.kind == InReg and not res.isTemp and
+      let aliasDest = i == 0 and res.kind == InReg and
                       tgt.op in {RevOp, BswapOp, RbitOp, CtzOp, ClzOp, PopcountOp} and
                       operandHome.kind == InReg and operandHome.r == res.r
       # No immediate atomics on a64 (the LL/SC loops have no spare scratch to

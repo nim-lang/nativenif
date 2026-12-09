@@ -5141,7 +5141,7 @@ proc emitInstr*(g: var CodeGen; c: Cursor; dest: var Location) =
           g.plan.locationOfSym(a.symId, cursorToPosition(g.buf[], a))
         else: noLoc
       let aliasDest = i == 0 and inPlace and res.kind == InReg and
-                      not res.isTemp and operandHome.kind == InReg and
+                      operandHome.kind == InReg and
                       operandHome.r == res.r
       var d =
         if aliasDest:
