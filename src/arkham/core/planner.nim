@@ -1588,69 +1588,6 @@ proc settleFloatBorrows(b: var Builder; procDecl: Cursor) =
     if name notin b.inheritedHomes: b.demoteToStack name
     dec i
 
-type
-  MemScan = object
-    ## Facts for the `copyMemIns` force-slot scan (`memForcedSlots`): each
-    ## local's declared slot, and every bare-local location operand of a
-    ## `copyMemIns` row with its byte count (-1 runtime, -2 absent/default).
-    declSlots: Table[SymId, AsmSlot]
-    instrLocCounts: Table[SymId, seq[int64]]
-
-proc scanMemAddr(b: var Builder; s: var MemScan; n0: Cursor) =
-  var n = n0
-  if n.kind != TagLit: return
-  if n.stmtKind == VarS:
-    var cc = n
-    inc cc                       # name
-    if cc.kind == SymbolDef:
-      let nm = cc.symId
-      inc cc; skip cc            # pragmas → type
-      s.declSlots[nm] = slotOf(b.prog[], cc)
-  if n.stmtKind == InstrS or n.exprKind == InstrC:
-    # A `copyMemIns` row's bare-local location operands: the emitter forwards
-    # them only when the byte count is the local's whole size, so any other
-    # count (or a runtime one) must keep the local in memory — the planner
-    # forces a slot for those below. A missing count defaults to the first
-    # location's size, which matches by construction.
-    let callee = sub(n)
-    if callee.hasMore and callee.kind == Symbol and
-        b.prog[].instrTarget.hasKey(callee.symId) and
-        b.prog[].instrTarget.getOrQuit(callee.symId).op == CopyMemOp:
-      let ops = memRowOperands(n)
-      var cnt = -2'i64           # absent: defaults to the first location's size
-      if ops.len >= 3:
-        let (ok, v) = constFold(b.prog[], ops[2])
-        cnt = if ok: v else: -1'i64
-      for k in 0 ..< min(2, ops.len):
-        let loc = memRowLoc(ops[k])
-        if loc.kind == Symbol:
-          if not s.instrLocCounts.hasKey(loc.symId):
-            s.instrLocCounts[loc.symId] = @[]
-          s.instrLocCounts.getOrQuit(loc.symId).add cnt
-  n.loopInto:
-    if n.stmtKind != ProcS:        # nested decls are not this proc's locals
-      scanMemAddr(b, s, n)
-    skip n
-
-proc memForcedSlots(b: var Builder; decl: Cursor): HashSet[SymId] =
-  ## Locals used as a bare `copyMemIns` location with a count other than
-  ## their whole size (or a runtime count): the emitters forward such
-  ## operands only at exactly the local's size, so these must stay in memory
-  ## (the assignment/aggregate paths would otherwise read a register local
-  ## through its own value as a pointer). A missing count defaults to the
-  ## first location's size and never forces.
-  result = initHashSet[SymId]()
-  if b.md.arch == Avr: return
-  var s = MemScan(declSlots: initTable[SymId, AsmSlot](),
-                  instrLocCounts: initTable[SymId, seq[int64]]())
-  scanMemAddr(b, s, decl)
-  for sym, counts in s.instrLocCounts:
-    if sym notin s.declSlots: continue
-    let ssize = s.declSlots.getOrQuit(sym).size.int64
-    for cnt in counts:
-      if cnt == -1 or (cnt >= 0 and cnt != ssize):
-        result.incl sym; break
-
 proc allocateProc*(buf: var TokenBuf; procDecl: Cursor; an: ProcAnalysis;
                    prog: var Program; md, entryMd: MachineDesc; tc: TypeCtx;
                    presealed: set[Reg] = {};
@@ -1694,16 +1631,6 @@ proc allocateProc*(buf: var TokenBuf; procDecl: Cursor; an: ProcAnalysis;
   b.plan.nrvoReg = nrvo.reg
   b.plan.divRegClobbered = an.clobbersDivReg
   b.plan.shiftRegClobbered = an.clobbersShiftReg
-  # copyMemIns row safety (issue #228): a bare local used as a row location
-  # with a count other than its whole size (or a runtime count) must stay in
-  # memory — the emitters forward row operands only at exactly the local's
-  # size. Force the slot in this copy of the analysis (the driver's own `an`
-  # is untouched); the alias set below then includes them as usual.
-  block:
-    let forced = memForcedSlots(b, procDecl)
-    for name in forced:
-      if b.an.vars.hasKey(name):
-        b.an.vars.getOrQuit(name).props.incl AddrTaken
   # The alias set, straight from the analyser's per-var props: the emitter's
   # store-forwarding mirrors need it, and it is a whole-proc fact, so it is copied
   # once here rather than re-derived per query (see `Plan.aliasable`).
