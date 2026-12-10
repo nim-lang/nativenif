@@ -25,9 +25,10 @@
 ## passed around as strings — the type/constant helpers return the `SymId` they
 ## mint, and `genExpr` yields its result through a `Location` (see arkham).
 
-import std / [assertions, tables, sets, algorithm, sequtils, strutils]
+import std / [assertions, syncio, tables, sets, algorithm, sequtils, strutils]
 import "." / spirv
 import nifcore, nifcdecl
+include compat2
 
 type
   SymClass = enum
@@ -108,7 +109,7 @@ proc scalarWidth(t: Cursor): int =
 
 proc intType(pg: var ProcGen; width: int; signed: bool): SymId =
   let key = (if signed: "i" else: "u") & $width
-  if key in pg.typeIds: return pg.typeIds[key]
+  if key in pg.typeIds: return pg.typeIds.getOrQuit(key)
   let id = mint(pg, (if signed: "int" else: "uint") & $width & idSuffix)
   pg.typeIds[key] = id
   case width
@@ -122,7 +123,7 @@ proc intType(pg: var ProcGen; width: int; signed: bool): SymId =
   result = id
 
 proc boolType(pg: var ProcGen): SymId =
-  if "bool" in pg.typeIds: return pg.typeIds["bool"]
+  if "bool" in pg.typeIds: return pg.typeIds.getOrQuit("bool")
   let id = mint(pg, "bool" & idSuffix)
   pg.typeIds["bool"] = id
   pg.types.def id, OpTypeBool:
@@ -130,7 +131,7 @@ proc boolType(pg: var ProcGen): SymId =
   result = id
 
 proc voidType(pg: var ProcGen): SymId =
-  if "void" in pg.typeIds: return pg.typeIds["void"]
+  if "void" in pg.typeIds: return pg.typeIds.getOrQuit("void")
   let id = mint(pg, "void" & idSuffix)
   pg.typeIds["void"] = id
   pg.types.def id, OpTypeVoid:
@@ -147,7 +148,7 @@ proc valueType(pg: var ProcGen; t: Cursor): SymId =
 
 proc ptrType(pg: var ProcGen; sc: SpirvOp; elem: SymId): SymId =
   let key = "ptr:" & $sc & ":" & $elem
-  if key in pg.typeIds: return pg.typeIds[key]
+  if key in pg.typeIds: return pg.typeIds.getOrQuit(key)
   let id = mint(pg, "ptr_" & $sc & "_" & stem(pg, elem) & idSuffix)
   pg.typeIds[key] = id
   pg.types.def id, OpTypePointer:
@@ -157,7 +158,7 @@ proc ptrType(pg: var ProcGen; sc: SpirvOp; elem: SymId): SymId =
 
 proc vecType(pg: var ProcGen; elem: SymId; n: int): SymId =
   let key = "vec:" & $elem & ":" & $n
-  if key in pg.typeIds: return pg.typeIds[key]
+  if key in pg.typeIds: return pg.typeIds.getOrQuit(key)
   let id = mint(pg, "v" & $n & stem(pg, elem) & idSuffix)
   pg.typeIds[key] = id
   pg.types.def id, OpTypeVector:
@@ -167,7 +168,7 @@ proc vecType(pg: var ProcGen; elem: SymId; n: int): SymId =
 
 proc funcType(pg: var ProcGen; m: var Module; ret: SymId; params: seq[SymId]): SymId =
   let key = "fn:" & $ret & ":" & params.mapIt($it).join(",")
-  if key in pg.typeIds: return pg.typeIds[key]
+  if key in pg.typeIds: return pg.typeIds.getOrQuit(key)
   let id = mint(pg, "fnty" & $m.counter & idSuffix)
   inc m.counter
   pg.typeIds[key] = id
@@ -178,7 +179,7 @@ proc funcType(pg: var ProcGen; m: var Module; ret: SymId; params: seq[SymId]): S
 
 proc constInt(pg: var ProcGen; typeId: SymId; v: int64): SymId =
   let key = "c:" & $typeId & ":" & $v
-  if key in pg.constIds: return pg.constIds[key]
+  if key in pg.constIds: return pg.constIds.getOrQuit(key)
   let id = mint(pg, stem(pg, typeId) & "_" & (if v < 0: "n" & $(-v) else: $v) & idSuffix)
   pg.constIds[key] = id
   pg.types.def id, OpConstant:
@@ -206,7 +207,8 @@ proc genBinop(m: var Module; pg: var ProcGen; n: Cursor; op: SpirvOp; dest: var 
   ## `(add/sub/mul <type> a b)` -> an `OpIAdd`/`OpISub`/`OpIMul` value.
   var c = n
   var resType = SymId(0)
-  var a, b: Location
+  var a = Location()
+  var b = Location()
   c.into:
     resType = valueType(pg, c); skip c
     genExpr(m, pg, c, resType, a); skip c
@@ -224,7 +226,7 @@ proc genExpr(m: var Module; pg: var ProcGen; n: Cursor; expected: SymId; dest: v
   if n.kind == Symbol:
     let name = n.symId
     if name notin pg.syms: err("unknown symbol: " & symName(n))
-    let s = pg.syms[name]
+    let s = pg.syms.getOrQuit(name)
     case s.cls
     of scParamValue:
       dest.s = s.id
@@ -266,14 +268,14 @@ proc genExpr(m: var Module; pg: var ProcGen; n: Cursor; expected: SymId; dest: v
       # `buf[idx]` read -> OpAccessChain + OpLoad.
       var c = n
       var bufName = SymId(0)
-      var idx: Location
+      var idx = Location()
       c.into:
         bufName = c.symId; skip c
         genExpr(m, pg, c, SymId(0), idx); skip c
         while c.hasMore: skip c                  # bound / extra (array `at`) operands
-      if bufName notin pg.syms or pg.syms[bufName].cls != scBuffer:
+      if bufName notin pg.syms or pg.syms.getOrQuit(bufName).cls != scBuffer:
         err("indexing a non-buffer")
-      let buf = pg.syms[bufName]
+      let buf = pg.syms.getOrQuit(bufName)
       let address = bufElemAddr(m, pg, buf, idx.s)
       let id = freshId(m, "t")
       pg.funcs.def id, OpLoad:
@@ -300,8 +302,8 @@ proc genStmt(m: var Module; pg: var ProcGen; n: Cursor) =
     if v.value.kind != DotToken:
       let name = v.name.symId
       if name notin pg.syms: err("local not pre-declared (nested var?)")
-      let s = pg.syms[name]
-      var val: Location
+      let s = pg.syms.getOrQuit(name)
+      var val = Location()
       genExpr(m, pg, v.value, s.typeId, val)
       pg.funcs.instr OpStore:
         pg.funcs.idRef s.id
@@ -313,16 +315,16 @@ proc genStmt(m: var Module; pg: var ProcGen; n: Cursor) =
         # `buf[idx] = rhs` -> OpAccessChain + OpStore.
         var lhs = c
         var bufName = SymId(0)
-        var idx: Location
+        var idx = Location()
         lhs.into:
           bufName = lhs.symId; skip lhs
           genExpr(m, pg, lhs, SymId(0), idx); skip lhs
           while lhs.hasMore: skip lhs
         skip c
-        if bufName notin pg.syms or pg.syms[bufName].cls != scBuffer:
+        if bufName notin pg.syms or pg.syms.getOrQuit(bufName).cls != scBuffer:
           err("assigning to a non-buffer index")
-        let buf = pg.syms[bufName]
-        var val: Location
+        let buf = pg.syms.getOrQuit(bufName)
+        var val = Location()
         genExpr(m, pg, c, buf.typeId, val)
         skip c
         let address = bufElemAddr(m, pg, buf, idx.s)
@@ -332,10 +334,10 @@ proc genStmt(m: var Module; pg: var ProcGen; n: Cursor) =
       elif c.kind == Symbol:
         let name = c.symId
         if name notin pg.syms: err("assignment to unknown symbol")
-        let s = pg.syms[name]
+        let s = pg.syms.getOrQuit(name)
         if s.cls != scLocalPtr: err("assignment to a non-variable")
         skip c
-        var val: Location
+        var val = Location()
         genExpr(m, pg, c, s.typeId, val)
         skip c
         pg.funcs.instr OpStore:
@@ -349,7 +351,7 @@ proc genStmt(m: var Module; pg: var ProcGen; n: Cursor) =
       if c.kind == DotToken:
         pg.funcs.instr OpReturn: discard
       else:
-        var val: Location
+        var val = Location()
         genExpr(m, pg, c, SymId(0), val)
         pg.funcs.instr OpReturnValue:
           pg.funcs.idRef val.s
@@ -627,7 +629,9 @@ proc translateModule*(input: var TokenBuf): TokenBuf =
   beginModule result
   result.instr OpCapability:
     result.enumOp Shader
-  for cap in sorted(toSeq(m.caps)):
+  var caps = toSeq(m.caps)
+  sort caps
+  for cap in caps:
     result.instr OpCapability:
       result.enumOp cap
   result.instr OpMemoryModel:
