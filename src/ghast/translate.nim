@@ -237,7 +237,7 @@ proc genExpr(m: var Module; pg: var ProcGen; n: Cursor; expected: SymId; dest: v
         pg.funcs.idRef s.id
       dest.s = id
     of scBuffer:
-      err("buffer '" & symString(pg.pool, name) & "' used as a scalar value")
+      err("buffer '" & symName(n) & "' used as a scalar value")
   elif n.kind == IntLit:
     if expected == SymId(0): err("integer literal without a type context")
     dest.s = constInt(pg, expected, intVal(n))
@@ -374,7 +374,7 @@ proc declareLocals(m: var Module; pg: var ProcGen; body: Cursor) =
       let typeId = valueType(pg, v.typ)
       let ptrId = ptrType(pg, Function, typeId)
       let name = v.name.symId
-      let idSym = mint(pg, symString(pg.pool, name))
+      let idSym = mint(pg, symName(v.name))
       pg.syms[name] = SymInfo(id: idSym, cls: scLocalPtr, typeId: typeId)
       pg.funcs.def idSym, OpVariable:
         pg.funcs.idRef ptrId
@@ -430,7 +430,7 @@ proc translateProc(m: var Module; procCursor: Cursor) =
       let pd = takeParamDecl(pc)
       let typeId = valueType(pg, pd.typ)
       let name = pd.name.symId
-      let idSym = mint(pg, symString(pg.pool, name))
+      let idSym = mint(pg, symName(pd.name))
       pg.syms[name] = SymInfo(id: idSym, cls: scParamValue, typeId: typeId)
       paramTypes.add typeId
       paramOrder.add (idSym, typeId)
@@ -533,7 +533,7 @@ proc translateKernel(m: var Module; procCursor: Cursor) =
           pg.decorations.idRef st
           pg.decorations.enumOp Block
         let sbPtr = ptrType(pg, StorageBuffer, st)
-        let varId = mint(pg, base(symString(pg.pool, pname)) & idSuffix)
+        let varId = mint(pg, base(symName(pd.name)) & idSuffix)
         pg.types.def varId, OpVariable:
           pg.types.idRef sbPtr
           pg.types.enumOp StorageBuffer
