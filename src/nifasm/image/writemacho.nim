@@ -131,7 +131,9 @@ proc writeMachO*(a: var GenContext; outfile: string) =
 
   # macOS arm64 requires code signing for all executables
   when defined(macosx):
-    let codesignResult = execCmd("codesign -s - " & quoteShell(outfile))
+    var codesignResult = -1
+    onRaiseQuit:
+      codesignResult = execCmd("codesign -s - " & quoteShell(outfile))
     if codesignResult != 0:
       quit("nifasm: codesign failed with exit code " & $codesignResult)
 
