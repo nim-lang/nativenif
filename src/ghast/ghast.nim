@@ -21,7 +21,7 @@
 import std / [os, syncio]
 import "." / [translate, render]
 import nifcore, nifcoreparse, nifcdecl
-include compat2
+include compat2   # onRaiseQuit
 
 proc main() =
   if paramCount() < 2:

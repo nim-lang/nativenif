@@ -28,7 +28,7 @@
 import std / [assertions, syncio, tables, sets, algorithm, sequtils, strutils]
 import "." / spirv
 import nifcore, nifcdecl
-include compat2
+include compat2   # getOrQuit on host Nim
 
 type
   SymClass = enum
