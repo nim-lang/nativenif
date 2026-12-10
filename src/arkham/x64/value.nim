@@ -170,7 +170,9 @@ proc scalarMemMov(g: var CodeGen; loc: Location; reg: Reg; load: bool) =
         if load: (g.emReg reg; g.ab.sym loc.name)
         else:    (g.ab.sym loc.name; g.emReg reg)
   of Glob:
-    if g.globalFoldsIntoAccess(loc.name):
+    if g.globalFoldsIntoAccess(loc.name) and
+        (not load or loc.typ.size != 1 or
+         (loc.typ.cls in {AUInt, ABool} and int(reg) < 8)):
       # The address folds INTO the access: one RIP-relative `mov` instead of an
       # `(lea T &g)` and a `(mov D (mem T))`, and no staging register at all — which
       # is the half that matters inside an address computation that has already spent

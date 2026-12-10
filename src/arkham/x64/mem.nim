@@ -233,16 +233,19 @@ proc globalFoldsIntoAccess*(g: var CodeGen; name: SymId): bool =
   ##
   ## Two conditions. It must be a real `.bss`/`.data` gvar rather than a rodata
   ## `const` label (`globalIsGvarSlot`, shared with the AArch64 fold), and its scalar
-  ## access must be 4 or 8 bytes wide: nifasm encodes the fold as a RIP-relative `mov`
-  ## that has to be exactly the 7 bytes the gvar patcher assumes, and 8-/16-bit loads
-  ## (a `movzx`/`movsx`, or an operand-size prefix) do not fit. A float global does not
-  ## take this path at all — `floatMemMov` owns those.
+  ## access must be 1, 4 or 8 bytes wide: nifasm encodes the fold as a RIP-relative
+  ## `mov` that has to be exactly the 7 bytes the gvar patcher assumes — a 1-byte
+  ## store fits under the pad REX and a 1-byte unsigned load fits as a REX-less
+  ## `movzx` for low registers (the load call sites gate on that and on unsigned;
+  ## a signed or high-register 1-byte load stays address-then-deref, as do
+  ## 2-byte accesses, whose operand-size prefix lands at 8). A float global does
+  ## not take this path at all — `floatMemMov` owns those.
   ##
   ## Everything this refuses keeps the address-then-deref pair, which is always legal.
   if not g.globalIsGvarSlot(name): return false
   var t = resolveType(g.prog, g.globalDeclType(name))
   let s = typeToSlot(t)
-  result = s.cls in {AInt, AUInt} and s.size in [4, 8]
+  result = s.cls in {AInt, AUInt, ABool} and s.size in [1, 4, 8]
 
 proc emTvarAddr*(g: var CodeGen; dest: Reg; name: SymId) =
   ## `dest ← &threadvar` — THIS thread's block address plus the tvar's FS offset.

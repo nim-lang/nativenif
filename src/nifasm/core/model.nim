@@ -11,7 +11,7 @@ type
     AddX64 = (ord(AddTagId), "add")  ## add instruction
     SubX64 = (ord(SubTagId), "sub")  ## subtract instruction
     MulX64 = (ord(MulTagId), "mul")  ## unsigned multiply
-    GloadX64 = (ord(GloadTagId), "gload")  ## load scalar from global S with the address folded into the access: AArch64 `adrp` + folded `ldr` (drops the address `add`), x86-64 a RIP-relative `mov` (drops the `lea`). x86-64 folds only a 4- or 8-byte integer/pointer global, so that the instruction is exactly the 7 bytes the gvar patcher assumes
+    GloadX64 = (ord(GloadTagId), "gload")  ## load scalar from global S with the address folded into the access: AArch64 `adrp` + folded `ldr` (drops the address `add`), x86-64 a RIP-relative `mov` (drops the `lea`). x86-64 folds only a 1-, 4- or 8-byte integer/pointer global (1-byte loads: unsigned, low registers only), so that the instruction is exactly the 7 bytes the gvar patcher assumes
     GstoreX64 = (ord(GstoreTagId), "gstore")  ## store scalar D to global S with the address folded into the access: AArch64 `adrp` + folded `str`, x86-64 a RIP-relative `mov`. Same 4-or-8-byte restriction as `(gload …)`
     AndX64 = (ord(AndTagId), "and")  ## bitwise and
     OrX64 = (ord(OrTagId), "or")  ## bitwise or
@@ -270,7 +270,7 @@ type
     Addw3A64 = (ord(Addw3TagId), "addw3")  ## 32-bit 3-operand add (D = A + B, W-form)
     Subw3A64 = (ord(Subw3TagId), "subw3")  ## 32-bit 3-operand subtract (D = A - B, W-form)
     Mulw3A64 = (ord(Mulw3TagId), "mulw3")  ## 32-bit 3-operand multiply (D = A * B, W-form)
-    GloadA64 = (ord(GloadTagId), "gload")  ## load scalar from global S with the address folded into the access: AArch64 `adrp` + folded `ldr` (drops the address `add`), x86-64 a RIP-relative `mov` (drops the `lea`). x86-64 folds only a 4- or 8-byte integer/pointer global, so that the instruction is exactly the 7 bytes the gvar patcher assumes
+    GloadA64 = (ord(GloadTagId), "gload")  ## load scalar from global S with the address folded into the access: AArch64 `adrp` + folded `ldr` (drops the address `add`), x86-64 a RIP-relative `mov` (drops the `lea`). x86-64 folds only a 1-, 4- or 8-byte integer/pointer global (1-byte loads: unsigned, low registers only), so that the instruction is exactly the 7 bytes the gvar patcher assumes
     GstoreA64 = (ord(GstoreTagId), "gstore")  ## store scalar D to global S with the address folded into the access: AArch64 `adrp` + folded `str`, x86-64 a RIP-relative `mov`. Same 4-or-8-byte restriction as `(gload …)`
     AndA64 = (ord(AndTagId), "and")  ## bitwise and
     OrrA64 = (ord(OrrTagId), "orr")  ## bitwise or
@@ -418,7 +418,7 @@ type
     Addw3M = (ord(Addw3TagId), "addw3")  ## 32-bit 3-operand add (D = A + B, W-form)
     Subw3M = (ord(Subw3TagId), "subw3")  ## 32-bit 3-operand subtract (D = A - B, W-form)
     Mulw3M = (ord(Mulw3TagId), "mulw3")  ## 32-bit 3-operand multiply (D = A * B, W-form)
-    GloadM = (ord(GloadTagId), "gload")  ## load scalar from global S with the address folded into the access: AArch64 `adrp` + folded `ldr` (drops the address `add`), x86-64 a RIP-relative `mov` (drops the `lea`). x86-64 folds only a 4- or 8-byte integer/pointer global, so that the instruction is exactly the 7 bytes the gvar patcher assumes
+    GloadM = (ord(GloadTagId), "gload")  ## load scalar from global S with the address folded into the access: AArch64 `adrp` + folded `ldr` (drops the address `add`), x86-64 a RIP-relative `mov` (drops the `lea`). x86-64 folds only a 1-, 4- or 8-byte integer/pointer global (1-byte loads: unsigned, low registers only), so that the instruction is exactly the 7 bytes the gvar patcher assumes
     GstoreM = (ord(GstoreTagId), "gstore")  ## store scalar D to global S with the address folded into the access: AArch64 `adrp` + folded `str`, x86-64 a RIP-relative `mov`. Same 4-or-8-byte restriction as `(gload …)`
     AndM = (ord(AndTagId), "and")  ## bitwise and
     OrrM = (ord(OrrTagId), "orr")  ## bitwise or
