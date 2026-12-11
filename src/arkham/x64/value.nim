@@ -908,8 +908,24 @@ proc reloadMemBase*(g: var CodeGen; pos: int) =
   if loc.kind notin {NamedStack, Mem}: return
   # `prematLval` calls this at STATEMENT position (its whole job is to emit the
   # base/index materialization before the consuming instruction), so an
-  let s = g.pickStagingSealed("a memory address base/index", loc.typ)
-  g.emitLoadLoc(loc, s)
+  var s = NoReg
+  if loc.kind == NamedStack:
+    # The slot is usually an `etmp` that `produceIntoMem` filled a moment ago,
+    # and the staging register it was computed in still MIRRORS it. Ask before
+    # picking: the pick below takes that very register (which ends the mirror)
+    # and then loads the value back into it from the slot.
+    let fwd = g.takeForwarded(loc)
+    if fwd.kind == InReg:
+      when BridgeCheck:
+        if not g.bridgeTakeAllowed(): bridgeOverDeclared(g)
+      s = fwd.r
+      g.pickedRegs.excl s                 # held as staging from here, not as a temp
+      g.plan.seal s
+      g.bindTemp(s, loc.typ)              # takes the register over from the mirror
+      g.stagingNote(s, "a memory address base/index")
+  if s == NoReg:
+    s = g.pickStagingSealed("a memory address base/index", loc.typ)
+    g.emitLoadLoc(loc, s)
   g.savedHomes[pos] = loc
   g.plan.planAtEmitTime(pos, regLoc(s, loc.typ))
 
