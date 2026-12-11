@@ -3145,17 +3145,52 @@ proc emitCondValue*(g: var CodeGen; c: Cursor; dest: var Location) =
   ## pool-dry path's `pickStagingSealed` CAN spill and must not come between, so
   ## that case keeps the branch form — consuming the very same live flags via the
   ## `jcc` tag `emitScalarCmp` handed back.
+  ##
+  ## `(not …)` is the same two instructions with the opposite `setcc`: `not (a == b)`
+  ## is `setne`, and `not b` for a plain bool `b` is `test b, b; sete`. Peeled here
+  ## rather than handed to `emitCond`, whose jump protocol turns a negation into a
+  ## branch diamond.
+  let lTrue = g.freshLabel()
+  var condDone = false
   block setccFastPath:
-    if c.kind != TagLit or c.exprKind notin {EqC, NeqC, LtC, LeC}: break setccFastPath
-    var aC, bC: Cursor
-    block:
-      var cc = c
-      cc.into:
-        aC = cc; skip cc
-        bC = cc; skip cc
-        while cc.hasMore: skip cc
-    if g.isFloatExpr(aC): break setccFastPath   # comisd + the xmm dance: unchanged
-    let tag = g.emitScalarCmp(aC, bC, c.exprKind, whenTrue = true)
+    var inner = c
+    var negated = false
+    while inner.kind == TagLit and inner.exprKind == NotC:
+      inc inner
+      negated = not negated
+    var tag: X64Inst
+    if inner.kind == TagLit and inner.exprKind in {EqC, NeqC, LtC, LeC}:
+      var aC, bC: Cursor
+      block:
+        var cc = inner
+        cc.into:
+          aC = cc; skip cc
+          bC = cc; skip cc
+          while cc.hasMore: skip cc
+      if g.isFloatExpr(aC): break setccFastPath   # comisd + the xmm dance: unchanged
+      tag = g.emitScalarCmp(aC, bC, inner.exprKind, whenTrue = not negated)
+    elif negated and not (inner.kind == TagLit and
+        inner.exprKind in {AndC, OrC, OvfC, TrueC, FalseC}) and
+        not (inner.kind == Symbol and g.condFuse.tag.hasKey(inner.symId)):
+      # a plain bool VALUE: zero is false, anything else true (`emitCond`'s reading)
+      var v = needsReg(ScalarSlot)
+      g.emitValue(inner, v)
+      if v.kind == InReg:
+        g.cmpZero v.r
+        g.freeVal(v)
+        tag = JeX64
+      else:
+        # a pool-dry etmp operand: its staging pick may spill, so the flags cannot
+        # be carried to a `setcc` — branch on them here and take the diamond below.
+        let s = g.pickStagingSealed("a bool cond operand", v.typ)
+        g.emitLoadLoc(v, s)
+        g.cmpZero s
+        g.emJcc(JeX64, lTrue)
+        g.giveBack s
+        condDone = true
+        break setccFastPath
+    else:
+      break setccFastPath
     if dest.kind in {Undef, NeedsReg, RegOrImm}: dest = g.takeTmp(ScalarSlot)
     if dest.kind == NamedStack and dest.spillTemp:
       let lT = g.freshLabel()
@@ -3177,9 +3212,8 @@ proc emitCondValue*(g: var CodeGen; c: Cursor; dest: var Location) =
     g.binImm(AndX64, res.r, 1)                  # the byte write left the rest alone
     dest = res
     return
-  let lTrue = g.freshLabel()
   let lEnd = g.freshLabel()
-  g.emitCond(c, lTrue, whenTrue = true)
+  if not condDone: g.emitCond(c, lTrue, whenTrue = true)
   if dest.kind in {Undef, NeedsReg, RegOrImm}: dest = g.takeTmp(ScalarSlot)
   if dest.kind == NamedStack and dest.spillTemp:
     # pool-dry etmp result: materialize through staging (free now — the

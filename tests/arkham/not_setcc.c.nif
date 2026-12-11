@@ -1,0 +1,73 @@
+(.nif27)
+(stmts
+ (proc :exit.0
+  (params
+   (param :code.0 . (i 32))) .
+  (pragmas (importc "exit"))
+  (stmts .))
+ (proc :notb.0
+  (params
+   (param :a.0 . (bool)))
+  (bool)
+  (pragmas (noinline))
+  (stmts
+   (var :r.0 . (bool) .)
+   (asgn r.0 (not a.0))
+   (ret r.0)))
+ (proc :noteq.0
+  (params
+   (param :a.1 . (i 64))
+   (param :b.1 . (i 64)))
+  (bool)
+  (pragmas (noinline))
+  (stmts
+   (var :r.1 . (bool) .)
+   (asgn r.1 (not (eq a.1 b.1)))
+   (ret r.1)))
+ (proc :notlt.0
+  (params
+   (param :a.2 . (i 64))
+   (param :b.2 . (i 64)))
+  (bool)
+  (pragmas (noinline))
+  (stmts
+   (var :r.2 . (bool) .)
+   (asgn r.2 (not (not (not (lt a.2 b.2)))))
+   (ret r.2)))
+ (proc :notmem.0
+  (params
+   (param :p.3 . (ptr (bool))))
+  (bool)
+  (pragmas (noinline))
+  (stmts
+   (var :r.3 . (bool) .)
+   (asgn r.3 (not (deref p.3)))
+   (ret r.3)))
+ (proc :notnot.0
+  (params
+   (param :a.4 . (bool)))
+  (bool)
+  (pragmas (noinline))
+  (stmts
+   (var :r.4 . (bool) .)
+   (asgn r.4 (not (not a.4)))
+   (ret r.4)))
+ (proc :main.0
+  (params)
+  (i 32)
+  (pragmas (exportc "main"))
+  (stmts
+   (var :t.0 . (bool) (true))
+   (var :f.0 . (bool) (false))
+   (var :acc.0 . (i 64) 0)
+   (ite (call notb.0 f.0) (stmts (asgn acc.0 (add (i 64) acc.0 1))) .)
+   (ite (call notb.0 t.0) (stmts (asgn acc.0 (add (i 64) acc.0 100))) .)
+   (ite (call noteq.0 3 4) (stmts (asgn acc.0 (add (i 64) acc.0 2))) .)
+   (ite (call noteq.0 5 5) (stmts (asgn acc.0 (add (i 64) acc.0 100))) .)
+   (ite (call notlt.0 7 2) (stmts (asgn acc.0 (add (i 64) acc.0 4))) .)
+   (ite (call notlt.0 2 7) (stmts (asgn acc.0 (add (i 64) acc.0 100))) .)
+   (ite (call notmem.0 (addr f.0)) (stmts (asgn acc.0 (add (i 64) acc.0 8))) .)
+   (ite (call notmem.0 (addr t.0)) (stmts (asgn acc.0 (add (i 64) acc.0 100))) .)
+   (ite (call notnot.0 t.0) (stmts (asgn acc.0 (add (i 64) acc.0 16))) .)
+   (ite (call notnot.0 f.0) (stmts (asgn acc.0 (add (i 64) acc.0 100))) .)
+   (call exit.0 (conv (i 32) acc.0)))))
