@@ -1,0 +1,120 @@
+(.nif27)
+(stmts
+ (proc :exit.0
+  (params
+   (param :code.0 .
+    (i 32))).
+  (pragmas
+   (importc "exit"))
+  (stmts .))
+ (proc :copyMemIns.0
+  (params
+   (param :dest.0 .
+    (ptr
+     (u 64)))
+   (param :src.1 .
+    (u 64))).
+  (pragmas
+   (intrinsic "copyMemIns")).)
+ (proc :copyMemIns.1
+  (params
+   (param :dest.1 .
+    (ptr
+     (u 32)))
+   (param :src.2 .
+    (u 32))).
+  (pragmas
+   (intrinsic "copyMemIns")).)
+ (proc :main.0
+  (params)
+  (i 32)
+  (pragmas
+   (exportc "main"))
+  (stmts
+   (var :src.0 .
+    (array
+     (u 8)8).)
+   (var :dst.0 .
+    (array
+     (u 8)8).)
+   (var :dst.1 .
+    (array
+     (u 8)4).)
+   (asgn
+    (at src.0 0)1)
+   (asgn
+    (at src.0 1)2)
+   (asgn
+    (at src.0 2)3)
+   (asgn
+    (at src.0 3)4)
+   (asgn
+    (at src.0 4)5)
+   (asgn
+    (at src.0 5)6)
+   (asgn
+    (at src.0 6)7)
+   (asgn
+    (at src.0 7)8)
+   (scope
+    (var :tmp.0 .
+     (u 64)0)
+    (instr copyMemIns.0
+     (haddr tmp.0)
+     (deref
+      (cast
+       (ptr
+        (u 64))
+       (addr src.0))))
+    (asgn tmp.0
+     (add
+      (u 64)tmp.0 1))
+    (instr copyMemIns.0
+     (haddr
+      (deref
+       (cast
+        (ptr
+         (u 64))
+        (addr dst.0))))tmp.0))
+   (scope
+    (var :tmp.1 .
+     (u 32)0)
+    (instr copyMemIns.1
+     (haddr tmp.1)
+     (deref
+      (cast
+       (ptr
+        (u 32))
+       (addr src.0))))
+    (asgn tmp.1
+     (add
+      (u 32)tmp.1 16777216))
+    (instr copyMemIns.1
+     (haddr
+      (deref
+       (cast
+        (ptr
+         (u 32))
+        (addr dst.1))))tmp.1))
+   (call exit.0
+    (conv
+     (i 32)
+     (add
+      (i 64)
+      (add
+       (i 64)
+       (conv
+        (i 64)
+        (at dst.0 0))
+       (conv
+        (i 64)
+        (at dst.0 7)))
+      (add
+       (i 64)
+       (conv
+        (i 64)
+        (at dst.1 0))
+       (conv
+        (i 64)
+        (at dst.1 3))))))
+   (ret 0))))
