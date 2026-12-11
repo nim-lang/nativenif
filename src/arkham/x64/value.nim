@@ -1164,6 +1164,15 @@ proc buildNestedAggrTemp(g: var CodeGen; valC, fty: Cursor): (SymId, int) =
 
 proc genAggrCopyStore*(g: var CodeGen; rhs: Cursor; dst: Location; size: int)
 
+proc isConstrExpr(c: Cursor): bool =
+  ## An `(oconstr …)`/`(aconstr …)`, possibly under byte-transparent `conv`/`cast`s:
+  ## what `genAggrInPlace` builds.
+  var x = c
+  while x.kind == TagLit and x.exprKind in {ConvC, CastC}:
+    x = sub(x)
+    skip x                                              # the target type
+  x.kind == TagLit and x.exprKind in {OconstrC, AconstrC}
+
 proc genFieldStore*(g: var CodeGen; dst: Location; valC: Cursor) =
   ## Store value `valC` into the aggregate-field destination `dst` — the `Field` case
   ## of `genStore`, and the ONE per-field store behind `genConstr`. A scalar/float/
@@ -1202,6 +1211,25 @@ proc genFieldStore*(g: var CodeGen; dst: Location; valC: Cursor) =
       g.genAggrInPlace(valC, fptr)
       g.giveBack fptr
       if gbTmp != NoReg: g.giveBack gbTmp
+  elif dst.typ.kind == AMem and dst.base.kind == FbReg and isConstrExpr(valC) and
+       (g.rb.isBoundTemp(dst.base.reg) or
+        (dst.base.reg in g.stagingHeld and not g.rb.isBound(dst.base.reg))):
+    # A constructor inside a constructor that is being built through an address
+    # register the build OWNS (`genConstrIntoLval`'s, a spilled by-ref base's, an
+    # enclosing in-place build's): step that register onto the field, build the
+    # inner one through it, step back. No register per nesting level — what the
+    # temp below exists to avoid — and no temp: `p[] = Node(hdr: 0, d: Data(…))`,
+    # the shape every `new`/`ref` construction has (the refcount header wraps the
+    # payload), stored the payload to the stack and then copied it over word by
+    # word. A destination the values may read never gets here: `genStore` builds
+    # a pointer-reached one that its constructor reads in an `aggtmp` first.
+    let r = dst.base.reg
+    # every member of a union starts at its beginning
+    let off = if typeSymIsUnion(g.prog, dst.aggrType): 0
+              else: fieldByteOffset(g.prog, dst.aggrType, dst.field)
+    if off != 0: g.binImm(AddX64, r, off)
+    g.genAggrInPlace(valC, r)
+    if off != 0: g.binImm(SubX64, r, off)
   elif dst.typ.kind == AMem:                            # nested aggregate field
     # Build the value into its own stack temp FIRST, holding nothing (see
     # `buildNestedAggrTemp`), and only then derive the field address for the copy.
@@ -1564,9 +1592,8 @@ proc genAconstr*(g: var CodeGen; c: Cursor; dst: Location) =
     g.aconstrElemStores(c, i, g.emAggrElemMem(dst.name, i))
 
 proc genAggrInPlace*(g: var CodeGen; c: Cursor; p: Reg) =
-  ## Build the constructor `c` — an `oconstr` or `aconstr` that
-  ## `containsEmptyAconstr` — straight into the aggregate at `[p]`; `p` holds that
-  ## address again afterwards. A `conv`/`cast` of one is byte-transparent.
+  ## Build the constructor `c` — an `oconstr` or `aconstr` — straight into the
+  ## aggregate at `[p]`; `p` holds that address again afterwards. A `conv`/`cast` of one is byte-transparent.
   var x = c
   while x.kind == TagLit and x.exprKind in {ConvC, CastC}:
     x = sub(x)

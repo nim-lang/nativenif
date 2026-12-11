@@ -1,0 +1,89 @@
+(.nif27)
+(stmts
+ (type :Inner.0 .
+  (object .
+   (fld :ia.0 . (i 64))
+   (fld :ib.0 . (i 64))))
+ (type :Arr2.0 . (array (i 32) 2))
+ (type :Mid.0 .
+  (object .
+   (fld :mtag.0 . (i 64))
+   (fld :min.0 . Inner.0)
+   (fld :marr.0 . Arr2.0)))
+ (type :Outer.0 .
+  (object .
+   (fld :rc.0 . (i 64))
+   (fld :mid.0 . Mid.0)
+   (fld :tail.0 . (i 64))))
+ (proc :exit.0
+  (params
+   (param :code.0 . (i 32))) .
+  (pragmas (importc "exit"))
+  (stmts .))
+ (proc :build.0
+  (params
+   (param :p.0 . (ptr Outer.0))
+   (param :x.0 . (i 64))
+   (param :y.0 . (i 64))) .
+  (pragmas (noinline))
+  (stmts
+   (asgn (deref p.0)
+    (oconstr Outer.0
+     (kv rc.0 1)
+     (kv mid.0
+      (oconstr Mid.0
+       (kv mtag.0 x.0)
+       (kv min.0
+        (oconstr Inner.0
+         (kv ia.0 y.0)
+         (kv ib.0 (add (i 64) x.0 y.0))))
+       (kv marr.0 (aconstr Arr2.0 5 6))))
+     (kv tail.0 9)))))
+ (proc :swap.0
+  (params
+   (param :p.1 . (ptr Outer.0))) .
+  (pragmas (noinline))
+  (stmts
+   (asgn (deref p.1)
+    (oconstr Outer.0
+     (kv rc.0 (dot (deref p.1) tail.0))
+     (kv mid.0
+      (oconstr Mid.0
+       (kv mtag.0 (dot (deref p.1) rc.0))
+       (kv min.0
+        (oconstr Inner.0
+         (kv ia.0 (dot (dot (dot (deref p.1) mid.0) min.0) ib.0))
+         (kv ib.0 (dot (dot (dot (deref p.1) mid.0) min.0) ia.0))))
+       (kv marr.0 (aconstr Arr2.0 7 8))))
+     (kv tail.0 (dot (dot (deref p.1) mid.0) mtag.0))))))
+ (proc :sum.0
+  (params
+   (param :p.2 . (ptr Outer.0)))
+  (i 64)
+  (pragmas (noinline))
+  (stmts
+   (ret
+    (add (i 64)
+     (add (i 64)
+      (add (i 64)
+       (mul (i 64) (dot (deref p.2) rc.0) 1)
+       (mul (i 64) (dot (dot (deref p.2) mid.0) mtag.0) 2))
+      (add (i 64)
+       (mul (i 64) (dot (dot (dot (deref p.2) mid.0) min.0) ia.0) 3)
+       (mul (i 64) (dot (dot (dot (deref p.2) mid.0) min.0) ib.0) 4)))
+     (add (i 64)
+      (add (i 64)
+       (conv (i 64) (at (dot (dot (deref p.2) mid.0) marr.0) 0))
+       (conv (i 64) (at (dot (dot (deref p.2) mid.0) marr.0) 1)))
+      (mul (i 64) (dot (deref p.2) tail.0) 5))))))
+ (proc :main.0
+  (params)
+  (i 32)
+  (pragmas (exportc "main"))
+  (stmts
+   (var :o.0 . Outer.0 .)
+   (call build.0 (addr o.0) 2 3)
+   (var :s1.0 . (i 64) (call sum.0 (addr o.0)))
+   (call swap.0 (addr o.0))
+   (var :s2.0 . (i 64) (call sum.0 (addr o.0)))
+   (call exit.0 (conv (i 32) (add (i 64) s1.0 s2.0))))))
