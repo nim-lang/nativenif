@@ -4930,6 +4930,16 @@ when declared(FldrqOp):
       g.emFReg d
       g.ab.intLit imm
 
+  proc vecPtrOperand(g: var CodeGen; a: Cursor): Location =
+    ## A vector load/store's pointer: read where it lies when it is a local in a
+    ## register (`instrOperandInPlace` — the rows only read it), else evaluated
+    ## into a register of its own. The vectorizer's pointers ARE such locals, so
+    ## the copy was one `mov` per load and per store in every vector loop.
+    result = g.instrOperandInPlace(a, {})
+    if result.kind == Undef:
+      result = g.takeInstrReg(g.exprSlot(a))
+      g.emitValue(a, result)
+
   proc emitVecInstr(g: var CodeGen; c: Cursor; op: IntrinsicOp;
                     argCurs: seq[Cursor]; dest: var Location) =
     case op
@@ -4937,8 +4947,7 @@ when declared(FldrqOp):
       # (instr fstrq p off v) — statement position, no result.
       let off = g.vecByteOff(argCurs[1])
       let vf = g.vecHomeF(argCurs[2])
-      var pd = g.takeInstrReg(g.exprSlot(argCurs[0]))
-      g.emitValue(argCurs[0], pd)
+      var pd = g.vecPtrOperand(argCurs[0])
       g.ab.tree MovupsX64:
         g.ab.tree MemX:
           g.emReg pd.r
@@ -4947,8 +4956,7 @@ when declared(FldrqOp):
       g.freeVal(pd)
     of FldrqOp:
       let off = g.vecByteOff(argCurs[1])
-      var pd = g.takeInstrReg(g.exprSlot(argCurs[0]))
-      g.emitValue(argCurs[0], pd)
+      var pd = g.vecPtrOperand(argCurs[0])
       g.vecTakeDest(c, dest, Vec128Slot)
       g.ab.tree MovupsX64:
         g.emFReg dest.f
