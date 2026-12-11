@@ -123,30 +123,164 @@ proc movFromSym(buf: var TokenBuf; c: Cursor; src: SymId; destNode: var Cursor):
   skip b
   result = not b.hasMore
 
+type
+  Scratch = object
+    reg: TagId       ## the register a `(rebind :name T (reg))` put the name on
+    wide: bool       ## `T` fills the register: a pointer, or a 64-bit integer
+
+  Walk = object
+    start, limit: int               ## the enclosing proc's token range
+    scratch: Table[SymId, Scratch]  ## this proc's `(rebind …)`s, latest wins
+
+proc rebindParts(buf: var TokenBuf; c: Cursor; name: var SymId; s: var Scratch): bool =
+  ## Is `c` a `(rebind :name T (reg))`? The register operand is a bare tag.
+  if c.kind != TagLit or buf.tags.tagName(c.cursorTagId) != "rebind": return false
+  var b = sub(c)
+  if not b.hasMore or b.kind != SymbolDef: return false
+  name = b.symId
+  skip b
+  if not b.hasMore or b.kind != TagLit: return false
+  let tn = buf.tags.tagName(b.cursorTagId)
+  if tn == "ptr" or tn == "aptr": s.wide = true
+  elif tn == "i" or tn == "u":
+    var w = sub(b)
+    s.wide = w.hasMore and w.kind == IntLit and w.intVal == 64
+  else: s.wide = false
+  skip b
+  if not b.hasMore or b.kind != TagLit: return false
+  s.reg = b.cursorTagId
+  var inner = sub(b)
+  if inner.hasMore: return false                 # `(reg)` has no operands
+  skip b
+  result = not b.hasMore
+
+proc memOfSym(buf: var TokenBuf; c: Cursor; slot: var SymId): bool =
+  ## Is `c` exactly `(mem <symbol>)` — a whole stack slot, no offset, no cast?
+  if c.kind != TagLit or buf.tags.tagName(c.cursorTagId) != "mem": return false
+  var b = sub(c)
+  if not b.hasMore or b.kind != Symbol: return false
+  slot = b.symId
+  skip b
+  result = not b.hasMore
+
+proc slotStore(buf: var TokenBuf; c: Cursor; slot, src: var SymId): bool =
+  ## `(mov (mem slot) src)` with a bare symbol source.
+  if c.kind != TagLit or buf.tags.tagName(c.cursorTagId) != "mov": return false
+  var b = sub(c)
+  if not b.hasMore or not memOfSym(buf, b, slot): return false
+  skip b
+  if not b.hasMore or b.kind != Symbol: return false
+  src = b.symId
+  skip b
+  result = not b.hasMore
+
+proc slotLoad(buf: var TokenBuf; c: Cursor; dst, slot: var SymId): bool =
+  ## `(mov dst (mem slot))` with a bare symbol destination.
+  if c.kind != TagLit or buf.tags.tagName(c.cursorTagId) != "mov": return false
+  var b = sub(c)
+  if not b.hasMore or b.kind != Symbol: return false
+  dst = b.symId
+  skip b
+  if not b.hasMore or not memOfSym(buf, b, slot): return false
+  skip b
+  result = not b.hasMore
+
+proc isKillOf(buf: var TokenBuf; c: Cursor; s: SymId): bool =
+  if c.kind != TagLit or buf.tags.tagName(c.cursorTagId) != "kill": return false
+  var b = sub(c)
+  if not b.hasMore or b.kind != Symbol or b.symId != s: return false
+  skip b
+  result = not b.hasMore
+
+proc readsIn(occs: Occs; s: SymId; start, limit: int): int =
+  ## How many mentions of `s` inside the proc are neither its definition nor a kill.
+  result = 0
+  for o in occs.getOrDefault(s):
+    if o.pos >= start and o.pos < limit and not o.benign: inc result
+
 proc trList(buf: var TokenBuf; c: var Cursor; dest: var TokenBuf; occs: Occs;
-            limit: int; folded: var int)
+            w: var Walk; folded: var int)
 
 proc trNode(buf: var TokenBuf; c: var Cursor; dest: var TokenBuf; occs: Occs;
-            limit: int; folded: var int) =
+            w: var Walk; folded: var int) =
   if c.kind == TagLit:
     # A `(proc …)` head is where the scratch-name counter restarts, so it is
     # also where the liveness question has to stop looking: everything inside
     # this subtree asks about `tmp0.0` and means THIS proc's.
-    let inner =
-      if buf.tags.tagName(c.cursorTagId) == "proc":
-        cursorToPosition(buf, c) + subtreeWidth(c)
-      else: limit
+    let isProc = buf.tags.tagName(c.cursorTagId) == "proc"
+    let saved = (w.start, w.limit)
+    if isProc:
+      w.start = cursorToPosition(buf, c)
+      w.limit = w.start + subtreeWidth(c)
+      w.scratch.clear()
+    else:
+      var nm = SymId(0)
+      var sc = Scratch()
+      if rebindParts(buf, c, nm, sc): w.scratch[nm] = sc
     dest.openTag c.cursorTagId
     c.loopInto:
-      trList(buf, c, dest, occs, inner, folded)
+      trList(buf, c, dest, occs, w, folded)
     dest.closeTag()
+    if isProc:
+      (w.start, w.limit) = saved
+      w.scratch.clear()
   else:
     dest.addSubtree c
     inc c
 
+proc spillRoundTrip(buf: var TokenBuf; c: var Cursor; dest: var TokenBuf; occs: Occs;
+                    w: var Walk; folded: var int): bool =
+  ## A value parked in a stack slot and read straight back into the register it
+  ## came from:
+  ##
+  ##   (mov (mem S) T1) (kill T1) (rebind :T2 U (reg)) (mov T2 (mem S))
+  ##
+  ## with `T1` bound to the same `reg`. Between the store and the load there is no
+  ## machine code at all — `kill` and `rebind` are naming directives — so the
+  ## register still holds the value and the load goes. When nothing else in the
+  ## proc reads `S`, the store goes too.
+  ##
+  ## This is what a pool-dry expression temp looks like when its consumer comes
+  ## right after its producer: `produceIntoMem` computes the operand in the
+  ## staging register and stores it to an `etmp` slot, and the consumer's first
+  ## act is to stage it again. Both ends have to fill the register — a pointer or
+  ## a 64-bit integer — or the load would also be the value's extension.
+  var slot = SymId(0)
+  var src = SymId(0)
+  if not slotStore(buf, c, slot, src): return false
+  if not w.scratch.hasKey(src): return false
+  let from0 = w.scratch.getOrDefault(src)
+  var k = c
+  skip k
+  if not k.hasMore or not isKillOf(buf, k, src): return false
+  var rb = k
+  skip rb
+  var t2 = SymId(0)
+  var to0 = Scratch()
+  if not rb.hasMore or not rebindParts(buf, rb, t2, to0): return false
+  var ld = rb
+  skip ld
+  var ldDst = SymId(0)
+  var ldSlot = SymId(0)
+  if not ld.hasMore or not slotLoad(buf, ld, ldDst, ldSlot): return false
+  if ldDst != t2 or ldSlot != slot or to0.reg != from0.reg or
+     not (from0.wide and to0.wide): return false
+  if readsIn(occs, slot, w.start, w.limit) != 2:
+    dest.addSubtree c                    # some other read wants the slot: keep the store
+  else:
+    inc folded
+  dest.addSubtree k
+  dest.addSubtree rb
+  w.scratch[t2] = to0
+  inc folded
+  skip c; skip c; skip c; skip c
+  result = true
+
 proc trList(buf: var TokenBuf; c: var Cursor; dest: var TokenBuf; occs: Occs;
-            limit: int; folded: var int) =
+            w: var Walk; folded: var int) =
   ## One step of a sibling walk, with the one-node lookahead the rules need.
+  let limit = w.limit
+  if spillRoundTrip(buf, c, dest, occs, w, folded): return
   var dst = SymId(0)
   var immNode = c
   if movImmDest(buf, c, dst, immNode):
@@ -172,7 +306,7 @@ proc trList(buf: var TokenBuf; c: var Cursor; dest: var TokenBuf; occs: Occs;
       skip c                 # the materializing mov
       skip c                 # the consumer
       return
-  trNode(buf, c, dest, occs, limit, folded)
+  trNode(buf, c, dest, occs, w, folded)
 
 proc peephole*(buf: var TokenBuf; immAnyDest: bool): int =
   ## Rewrite `buf` in place; returns the number of instructions removed.
@@ -195,8 +329,9 @@ proc peephole*(buf: var TokenBuf; immAnyDest: bool): int =
   result = 0
   block:
     var c = beginRead(buf)
+    var w = Walk(start: 0, limit: buf.len, scratch: initTable[SymId, Scratch]())
     while c.hasMore:
-      trList(buf, c, res, occs, buf.len, result)
+      trList(buf, c, res, occs, w, result)
     endRead c
   buf = ensureMove res
   when defined(arkhamPeepDbg):
