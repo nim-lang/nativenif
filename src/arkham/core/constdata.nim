@@ -121,6 +121,44 @@ proc isConstScalarInit*(c: Cursor): bool =
   of TagLit: v.exprKind in {TrueC, FalseC, NilC, InfC, NeginfC, NanC}
   else: false
 
+proc scalarConstImm*(p: var Program; decl: Cursor): (bool, int64) =
+  ## The VALUE of a module-level `(const :name pragmas T value)` whose type is an
+  ## integer-class scalar (int / uint / char / bool) and whose value is a
+  ## literal: `(true, v)` with `v` in the register form of `T` — sign- or
+  ## zero-extended from `T`'s width. `(false, 0)` for everything else: a `gvar`, a
+  ## float (it lives in an xmm register and has no immediate form), a pointer
+  ## (`nil` is typed), an aggregate.
+  ##
+  ## Such a const is also laid out as rodata, because its address may be taken;
+  ## but a READ of it is the immediate, not a load of the four bytes behind a
+  ## `lea`. `const NoFile = FileId(0)` reaches the backend as a symbol — the
+  ## front end only inlines consts of non-`distinct` literal type — and every
+  ## `x != NoFile` paid `lea r, [NoFile]; mov r, [r]` for a zero.
+  result = (false, 0'i64)
+  var d = decl
+  if d.stmtKind != ConstS: return
+  inc d; skip d; skip d                        # name, pragmas → the type
+  let typ = d
+  skip d
+  if not d.hasMore or d.kind == DotToken: return   # value-less: a gvar slot
+  if not isConstScalarInit(d): return
+  let rt = resolveType(p, typ)
+  if rt.kind != TagLit: return
+  var signed = false
+  case rt.typeKind
+  of IT: signed = true
+  of UT, CT, BoolT: discard
+  else: return
+  let bits = typeSizeAlign(p, rt)[0] * 8
+  if bits <= 0: return
+  var v = d
+  while v.kind == TagLit and v.exprKind in {SufC, ParC, CastC, ConvC, NegC}:
+    if v.exprKind in {CastC, ConvC}: (inc v; skip v)
+    else: inc v
+  if v.kind == FloatLit or (v.kind == TagLit and v.exprKind notin {TrueC, FalseC}):
+    return                                     # a float under a conversion; `nil`
+  result = (true, cast[int64](maskToWidth(constLitBits(d), bits, signed)))
+
 proc peelAggrConv(c: Cursor): Cursor =
   ## An aggregate constant under a `(conv T …)`: sem wraps a constructor in the
   ## conversion to its own (instantiated) type — `let b = some(10)` for a

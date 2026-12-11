@@ -777,10 +777,16 @@ proc emitValue*(g: var CodeGen; c: Cursor; dest: var Location) =
         else:
           g.place(home, dest.r)
     else:
+      let si = g.lookupSym(c.symId)
+      if si.cat == scGlobal:
+        # a scalar `const`: its value, not a load of its rodata (`scalarConstImm`)
+        let (isImm, cval) = scalarConstImm(g.prog, si.decl)
+        if isImm:
+          g.emitLeafImm(dest, immLoc(cval, ScalarSlot))
+          return
       g.forceRegDest(dest)
       if dest.kind == NamedStack and dest.spillTemp:
         g.produceIntoMem(c, dest); return
-      let si = g.lookupSym(c.symId)
       if si.cat == scProc:                        # a proc as a value → its code pointer
         if dest.isTemp and not g.rb.isBoundTemp(dest.r): g.bindTemp(dest.r, dest.typ)
         g.ab.tree LeaX64: (g.emReg dest.r; g.ab.sym si.asmName)
@@ -2295,6 +2301,14 @@ proc isSizeofLeaf(n: Cursor): bool {.inline.} =
   ## hands back an `Imm`).
   n.kind == TagLit and n.exprKind == SizeofC
 
+proc isScalarConstSym(g: var CodeGen; n: Cursor): bool =
+  ## A module-level scalar `const` read: `emitValue` hands back its value as an
+  ## `Imm` (`scalarConstImm`), so it is an immediate leaf like a literal.
+  if n.kind != Symbol: return false
+  if g.plan.locationOfSym(n.symId, cursorToPosition(g.buf[], n)).kind != NoLoc: return false
+  let si = g.lookupSym(n.symId)
+  si.cat == scGlobal and scalarConstImm(g.prog, si.decl)[0]
+
 proc foldInto(g: var CodeGen; fop: X64Inst; rD: Reg; loc: Location; cur: Cursor; typ: AsmSlot) =
   ## `rD op= loc` for a LEAF location; `cur` is its node (a memory fold materializes
   ## its address from it). A 64-bit immediate stages through a register.
@@ -2404,8 +2418,8 @@ proc emitBin*(g: var CodeGen; c: Cursor; dest: var Location) =
   # `(sizeof T)` is an immediate too: `emitValue` resolves it to an `Imm` like a
   # literal. Counted as COMPUTED it took a register of its own (`mov r, 8`) and
   # became the accumulator — `sizeof(T) * n` was `mov r, 8; imul r, n`.
-  let lhsImm = isImmLeaf(lhsC) or isSizeofLeaf(lhsC)
-  let rhsImm = isImmLeaf(rhsC) or isSizeofLeaf(rhsC)
+  let lhsImm = isImmLeaf(lhsC) or isSizeofLeaf(lhsC) or g.isScalarConstSym(lhsC)
+  let rhsImm = isImmLeaf(rhsC) or isSizeofLeaf(rhsC) or g.isScalarConstSym(rhsC)
   let lhsLeaf = lhsMem or g.isFoldableLeaf(lhsC) or lhsImm
   let rhsLeaf = rhsMem or g.isFoldableLeaf(rhsC) or rhsImm
   let resSlot = g.binResultSlot(resTypeC)

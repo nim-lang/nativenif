@@ -1,0 +1,64 @@
+(.nif27)
+(stmts
+ (const :NoFile.0 . (u 32) (suf 0u "u32"))
+ (const :Neg.0 . (i 8) -3)
+ (const :Big.0 . (u 64) 18446744069414584321u)
+ (const :Seven.0 . (i 64) 7)
+ (const :Flag.0 . (bool) (true))
+ (proc :exit.0
+  (params
+   (param :code.0 . (i 32))) .
+  (pragmas (importc "exit"))
+  (stmts .))
+ (proc :isValid.0
+  (params
+   (param :x.0 . (u 32)))
+  (bool)
+  (pragmas (noinline))
+  (stmts
+   (ret (neq x.0 NoFile.0))))
+ (proc :isNeg.0
+  (params
+   (param :x.1 . (i 8)))
+  (bool)
+  (pragmas (noinline))
+  (stmts
+   (var :b.1 . (i 8) Neg.0)
+   (ret (eq x.1 b.1))))
+ (proc :isBig.0
+  (params
+   (param :x.2 . (u 64)))
+  (bool)
+  (pragmas (noinline))
+  (stmts
+   (ret (eq Big.0 x.2))))
+ (proc :addc.0
+  (params
+   (param :x.3 . (i 64)))
+  (i 64)
+  (pragmas (noinline))
+  (stmts
+   (ret (add (i 64) (mul (i 64) Seven.0 x.3) (sub (i 64) x.3 Seven.0)))))
+ (proc :viaAddr.0
+  (params)
+  (i 64)
+  (pragmas (noinline))
+  (stmts
+   (var :p.4 . (ptr (i 64)) (addr Seven.0))
+   (ret (deref p.4))))
+ (proc :main.0
+  (params)
+  (i 32)
+  (pragmas (exportc "main"))
+  (stmts
+   (var :acc.0 . (i 64) 0)
+   (ite (call isValid.0 5u) (stmts (asgn acc.0 (add (i 64) acc.0 1))) .)
+   (ite (call isValid.0 0u) (stmts (asgn acc.0 (add (i 64) acc.0 100))) .)
+   (ite (call isNeg.0 -3) (stmts (asgn acc.0 (add (i 64) acc.0 2))) .)
+   (ite (call isNeg.0 3) (stmts (asgn acc.0 (add (i 64) acc.0 100))) .)
+   (ite (call isBig.0 18446744069414584321u) (stmts (asgn acc.0 (add (i 64) acc.0 4))) .)
+   (ite (call isBig.0 1u) (stmts (asgn acc.0 (add (i 64) acc.0 100))) .)
+   (ite Flag.0 (stmts (asgn acc.0 (add (i 64) acc.0 8))) .)
+   (asgn acc.0 (add (i 64) acc.0 (call addc.0 9)))
+   (asgn acc.0 (add (i 64) acc.0 (call viaAddr.0)))
+   (call exit.0 (conv (i 32) acc.0)))))

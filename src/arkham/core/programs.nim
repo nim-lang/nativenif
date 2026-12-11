@@ -2190,7 +2190,7 @@ proc canHomeInRegPair*(p: var Program; typeSym: SymId): bool =
 
 # ── compile-time integer constant evaluation ────────────────────────────────
 
-proc maskToWidth(v: uint64; bits: int; signed: bool): uint64 =
+proc maskToWidth*(v: uint64; bits: int; signed: bool): uint64 =
   ## Wrap a 64-bit result to the operation's width, keeping the 64-bit pattern
   ## sign-extended for signed types so nested folds see the right value.
   if bits >= 64: return v
