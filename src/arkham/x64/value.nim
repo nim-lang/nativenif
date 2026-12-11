@@ -633,6 +633,41 @@ proc emitBitBuiltin(g: var CodeGen; argCurs: seq[Cursor]; builtin: string) =
   else:
     raiseAssert "arkham x64n: bit builtin not yet implemented: " & builtin
 
+proc produceInStaging(g: var CodeGen; c: Cursor; typ: AsmSlot): Reg =
+  ## The value of `c` in a transient staging register, bound, and owed a
+  ## `giveBack`. The half of a produce-into-memory that comes before the store —
+  ## and all of it for a consumer that wants the value in a register anyway
+  ## (`prematSpilled`).
+  if c.kind == TagLit and c.exprKind in {DerefC, DotC, AtC, PatC} and
+     lvalHasComputedPart(c):
+    # A LOAD whose ADDRESS is itself computed: the address must be
+    # materialized before any transfer register is needed, and the address
+    # registers die with the `(mem …)` tree. Taking the transfer register up
+    # front (below) would hold it across that materialization — one register per
+    # level of a spilled address chain, which overruns the r10/r11 budget at
+    # depth 3. See `emitMemLoad`'s `late`.
+    #
+    # An address with NO computed part takes the path below instead: there is no
+    # recursion for `late` to protect, and the staging register taken up front is
+    # the one a global base leas into (`globBase`), so the load costs ONE
+    # register rather than two.
+    var d = needsReg(typ)
+    g.emitMemLoad(c, d, late = true)
+    return d.r
+  # The staging reg is NOT bound/sealed across the recursion: a leaf/combine
+  # binds it only when it materializes the value, so a deep right-nested
+  # spilled chain reuses the SAME bridge register level-by-level — one
+  # always-free bridge keeps produce-into total at ANY depth.
+  # Statement position: nothing is half-emitted here, so `pickStaging` may fall
+  result = g.pickStaging("a produce-into-memory spill")
+  var d = regLoc(result, typ, isTemp = true)
+  g.emitValue(c, d)
+  # `result` carries the produced value on and MUST be a tracked binding. A
+  # bin/combine producer already bound it; a LEAF (symbol/load/imm) produced
+  # into a register does not — bind it here so `emReg` emits the checked name.
+  # `giveBack` unbinds.
+  if not g.rb.isBoundTemp(result): g.bindTemp(result, typ)
+
 proc produceIntoMem*(g: var CodeGen; c: Cursor; dst: Location) =
   ## Totality bridge of the FUSED core: `dst` is an `(s)` spill slot (`etmpN.0`,
   ## minted when `takeTmp` found the pools dry). Materialize the value into a
@@ -649,40 +684,10 @@ proc produceIntoMem*(g: var CodeGen; c: Cursor; dst: Location) =
       return
   when defined(arkhamDbgSpill):
     stderr.writeLine "DBG produceIntoMem slot=" & g.spelling(dst.name)
-  if c.kind == TagLit and c.exprKind in {DerefC, DotC, AtC, PatC} and
-     lvalHasComputedPart(c):
-    # A LOAD into the slot whose ADDRESS is itself computed: the address must be
-    # materialized before any transfer register is needed, and the address
-    # registers die with the `(mem …)` tree. Taking the transfer register up
-    # front (below) would hold it across that materialization — one register per
-    # level of a spilled address chain, which overruns the r10/r11 budget at
-    # depth 3. See `emitMemLoad`'s `late`.
-    #
-    # An address with NO computed part takes the path below instead: there is no
-    # recursion for `late` to protect, and the staging register taken up front is
-    # the one a global base leas into (`globBase`), so the load costs ONE
-    # register rather than two.
-    var d = needsReg(dst.typ)
-    g.emitMemLoad(c, d, late = true)
-    g.emitStoreLoc(dst, d.r)
-    # The staging register still holds what the slot now holds — keep it as a
-    # mirror so the read this spill exists to serve costs no reload.
-    if not g.releaseAsMirror(d.r, dst): g.giveBack d.r
-    return
-  # The staging reg is NOT bound/sealed across the recursion: a leaf/combine
-  # binds it only when it materializes the value, so a deep right-nested
-  # spilled chain reuses the SAME bridge register level-by-level — one
-  # always-free bridge keeps produce-into total at ANY depth.
-  # Statement position: nothing is half-emitted here, so `pickStaging` may fall
-  let s = g.pickStaging("a produce-into-memory spill")
-  var d = regLoc(s, dst.typ, isTemp = true)
-  g.emitValue(c, d)
-  # `s` carries the produced value into the spill store and MUST be a tracked
-  # binding. A bin/combine producer already bound it; a LEAF (symbol/load/imm)
-  # produced into a register does not — bind it here so `emitStoreLoc`'s
-  # `emReg s` emits the checked name. `giveBack` unbinds.
-  if not g.rb.isBoundTemp(s): g.bindTemp(s, dst.typ)
+  let s = g.produceInStaging(c, dst.typ)
   g.emitStoreLoc(dst, s)                 # spill the produced value to its `(s)` slot
+  # The staging register still holds what the slot now holds — keep it as a
+  # mirror so the read this spill exists to serve costs no reload.
   if not g.releaseAsMirror(s, dst): g.giveBack s   # else: kept as a mirror, still bound
 
 proc emitLeafImm*(g: var CodeGen; dest: var Location; natural: Location) =
@@ -929,6 +934,35 @@ proc reloadMemBase*(g: var CodeGen; pos: int) =
   g.savedHomes[pos] = loc
   g.plan.planAtEmitTime(pos, regLoc(s, loc.typ))
 
+proc prematSpilled(g: var CodeGen; pos: int; valueCur: Cursor): bool =
+  ## An address operand that `getExpr` homed in an `etmp` slot because the temp
+  ## pool was dry. The slot is the wrong home for it: the operand has exactly one
+  ## reader, the `(mem …)` being built, which needs it in a register and — via
+  ## `reloadMemBase` — fetches it back the moment it is stored. So produce it in
+  ## the staging register that reload would have picked and hold it there; the
+  ## slot is never written. `restoreMemBase` releases the register as before.
+  let home = g.plan.planned(pos)
+  if home.kind != NamedStack or not home.spillTemp or home.typ.cls != AInt:
+    return false
+  var vc = valueCur
+  while true:                            # see `produceIntoMem`
+    let ti = g.transparentCastInner(vc, home)
+    if not ti.hit: break
+    vc = ti.inner
+  g.bridgeRaise(bdTwoInRegs, "a spilled address operand")   # held past this proc
+  let s = g.produceInStaging(vc, home.typ)
+  let bt = g.tmpBindTyp.getOrDefault(s)
+  if bt.cls != home.typ.cls or bt.size != home.typ.size:
+    # The producer named the register by its own type; the slot would have
+    # relabelled the bits as `home.typ`, so do the same.
+    g.unbindTemp(s)
+    g.bindTemp(s, home.typ)
+  g.plan.seal s
+  g.stagingNote(s, "a memory address base/index")
+  g.savedHomes[pos] = home
+  g.plan.planAtEmitTime(pos, regLoc(s, home.typ))
+  result = true
+
 proc prematAddrVal*(g: var CodeGen; c: Cursor) =
   ## Materialize an lvalue base/index value `c` into a register for the enclosing
   ## `(mem …)`. A register-homed base materializes in place; a genuinely spilled base
@@ -936,6 +970,7 @@ proc prematAddrVal*(g: var CodeGen; c: Cursor) =
   ## the lvalue tree (NOT general `emitValue`). The destination was decided by
   ## `emitLvalue` (`resolveLvalVal`) and parked in the memo; thread it.
   let pos = cursorToPosition(g.buf[], c)
+  if g.prematSpilled(pos, c): return
   var d = g.plan.planned(pos)
   g.emitValue(c, d)
   g.plan.planAtEmitTime(pos, d)
@@ -948,6 +983,7 @@ proc prematAddrValAs(g: var CodeGen; c, valueCur: Cursor) =
   ## pointer expression. Everything downstream (`emLvalAddr`, `unbindLvalTemps`) keys
   ## off that position and is unchanged — only the value in the register differs.
   let pos = cursorToPosition(g.buf[], c)
+  if g.prematSpilled(pos, valueCur): return
   var d = g.plan.planned(pos)
   g.emitValue(valueCur, d)
   g.plan.planAtEmitTime(pos, d)
@@ -3804,6 +3840,16 @@ proc emitCast*(g: var CodeGen; c: Cursor; dest: var Location) =
     # it is not hypothetical: `shift_count_clobbers_mask` reaches it on x86-64
     # today. The re-representation below is a register operation, so bring the
     # value into the bridge, let the tail convert it there, and store it back.
+    block:
+      # …unless there is nothing to convert: an address read as an integer, or
+      # the reverse at full width, is the same 64 bits in the slot. Only the
+      # Location's type changes — no round trip through the bridge.
+      let ptrT = isPtrType(tc)
+      let ptrS = isPtrType(resolveType(g.prog, g.getType(inner)))
+      if (ptrS and (ptrT or intTypeWidth(tc) == 64)) or
+         (ptrT and g.srcWidthSigned(inner)[0] == 64):
+        dest.typ = (if ptrT: slotOf(g.prog, targetCur) else: ScalarSlot)
+        return
     innerSlot = dest
     let s = g.pickStagingSealed("a spilled cast inner", ScalarSlot)
     g.emitLoadLoc(innerSlot, s)
