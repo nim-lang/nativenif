@@ -2290,6 +2290,11 @@ proc genStore*(g: var CodeGen; rhs: Cursor; dst: Location) =
       g.storeScalar(dst, v)
 
 # ── emitBin's two operand-side helpers ───────────────────────────────────────
+proc isSizeofLeaf(n: Cursor): bool {.inline.} =
+  ## A bare `(sizeof T)`: a compile-time immediate (`emitValue`'s `SizeofC` row
+  ## hands back an `Imm`).
+  n.kind == TagLit and n.exprKind == SizeofC
+
 proc foldInto(g: var CodeGen; fop: X64Inst; rD: Reg; loc: Location; cur: Cursor; typ: AsmSlot) =
   ## `rD op= loc` for a LEAF location; `cur` is its node (a memory fold materializes
   ## its address from it). A 64-bit immediate stages through a register.
@@ -2396,8 +2401,13 @@ proc emitBin*(g: var CodeGen; c: Cursor; dest: var Location) =
   # front-end spells a typed one `(suf 511u "u32")`.
   var lhsMem = g.isFoldableMemLeaf(lhsC)
   var rhsMem = g.isFoldableMemLeaf(rhsC)
-  let lhsLeaf = lhsMem or g.isFoldableLeaf(lhsC) or isImmLeaf(lhsC)
-  let rhsLeaf = rhsMem or g.isFoldableLeaf(rhsC) or isImmLeaf(rhsC)
+  # `(sizeof T)` is an immediate too: `emitValue` resolves it to an `Imm` like a
+  # literal. Counted as COMPUTED it took a register of its own (`mov r, 8`) and
+  # became the accumulator — `sizeof(T) * n` was `mov r, 8; imul r, n`.
+  let lhsImm = isImmLeaf(lhsC) or isSizeofLeaf(lhsC)
+  let rhsImm = isImmLeaf(rhsC) or isSizeofLeaf(rhsC)
+  let lhsLeaf = lhsMem or g.isFoldableLeaf(lhsC) or lhsImm
+  let rhsLeaf = rhsMem or g.isFoldableLeaf(rhsC) or rhsImm
   let resSlot = g.binResultSlot(resTypeC)
 
   # ── leaf op computed: the rhs accumulates, the leaf lhs folds after ─────────
@@ -2456,7 +2466,12 @@ proc emitBin*(g: var CodeGen; c: Cursor; dest: var Location) =
   # one to PLACE (`mov res, [mem]` is one instruction at any width) and the other
   # leaf folds. Folding the memory leaf costs a staging load whenever the field is
   # narrower than 8 bytes (`add r64, m32` does not exist — see `binFold`).
-  if lhsLeaf and rhsLeaf and rhsMem and not lhsMem and commutativeExpr(ek):
+  # An immediate lhs beside a non-immediate leaf goes the same way: placed, it is a
+  # `mov r, imm` and the op needs the other operand's register form (`mov r, 8;
+  # imul r, n`); folded, it is the op's own immediate — and `binImm` makes the
+  # multiply by a power of two a shift.
+  if lhsLeaf and rhsLeaf and commutativeExpr(ek) and
+     ((rhsMem and not lhsMem) or (lhsImm and not rhsImm)):
     swap(lhsC, rhsC)
     swap(lhsMem, rhsMem)
   var lLoc: Location

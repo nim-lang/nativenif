@@ -1,0 +1,69 @@
+(.nif27)
+(stmts
+ (type :Pair.0 .
+  (object .
+   (fld :pa.0 . (i 64))
+   (fld :pb.0 . (i 64))
+   (fld :pc.0 . (i 64))))
+ (proc :exit.0
+  (params
+   (param :code.0 . (i 32))) .
+  (pragmas (importc "exit"))
+  (stmts .))
+ (proc :szmul.0
+  (params
+   (param :n.0 . (i 64)))
+  (i 64)
+  (pragmas (noinline))
+  (stmts
+   (ret (add (i 64) (mul (i 64) (sizeof Pair.0) n.0) 1))))
+ (proc :mul8.0
+  (params
+   (param :n.1 . (i 64)))
+  (i 64)
+  (pragmas (noinline))
+  (stmts
+   (ret (mul (i 64) 8 n.1))))
+ (proc :mul5u.0
+  (params
+   (param :n.2 . (u 8)))
+  (u 8)
+  (pragmas (noinline))
+  (stmts
+   (ret (mul (u 8) 5 n.2))))
+ (proc :subl.0
+  (params
+   (param :n.3 . (i 64)))
+  (i 64)
+  (pragmas (noinline))
+  (stmts
+   (ret (sub (i 64) 50 n.3))))
+ (proc :andmem.0
+  (params
+   (param :p.4 . (ptr (i 64))))
+  (i 64)
+  (pragmas (noinline))
+  (stmts
+   (ret (bitand (i 64) 12 (deref p.4)))))
+ (proc :selfmul.0
+  (params
+   (param :n.5 . (i 64)))
+  (i 64)
+  (pragmas (noinline))
+  (stmts
+   (asgn n.5 (mul (i 64) (sizeof (i 16)) n.5))
+   (ret n.5)))
+ (proc :main.0
+  (params)
+  (i 32)
+  (pragmas (exportc "main"))
+  (stmts
+   (var :v.0 . (i 64) 10)
+   (var :acc.0 . (i 64) 0)
+   (asgn acc.0 (add (i 64) acc.0 (call szmul.0 2)))
+   (asgn acc.0 (add (i 64) acc.0 (call mul8.0 3)))
+   (asgn acc.0 (add (i 64) acc.0 (conv (i 64) (call mul5u.0 60))))
+   (asgn acc.0 (add (i 64) acc.0 (call subl.0 44)))
+   (asgn acc.0 (add (i 64) acc.0 (call andmem.0 (addr v.0))))
+   (asgn acc.0 (add (i 64) acc.0 (call selfmul.0 7)))
+   (call exit.0 (conv (i 32) acc.0)))))
