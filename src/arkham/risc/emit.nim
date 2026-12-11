@@ -1140,6 +1140,57 @@ proc freshLabel*(g: var CodeGen): SymId =
   result = g.lengSym(synth("L") & $g.labelCount & ".0")
   inc g.labelCount
 
+proc dropHeldGlobal*(g: var CodeGen; name: SymId) =
+  ## Forget one held scalar-global address WITHOUT releasing its register:
+  ## the entry dies (validity), the still-bound register becomes an orphan
+  ## reclaimable under pressure (`reclaimHeldReg`). Unbinding HERE, at a
+  ## label definition, is what the first redo got wrong — a release at the
+  ## label point miscompiles (shoggoth segfaulted via a corrupted seq
+  ## header); releases only happen at materialization points below, in
+  ## straight-line emission order like every other `dropBridge`.
+  if g.gAddrRegs.hasKey(name):
+    let (r, bindName) = g.gAddrRegs.getOrQuit(name)
+    if g.rb.boundName(r) == bindName: g.gAddrOrphans.add r
+    g.gAddrRegs.del name
+
+proc releaseHeldGlobal*(g: var CodeGen; name: SymId) =
+  ## Evict one LIVE held entry with release: unbind its register if it still
+  ## carries our binding (a rebind since may have given the register to
+  ## another temp, which is not ours to release), then forget the entry.
+  if g.gAddrRegs.hasKey(name):
+    let (r, bindName) = g.gAddrRegs.getOrQuit(name)
+    if g.rb.boundName(r) == bindName: g.unbindTemp(r)
+    g.gAddrRegs.del name
+
+proc reclaimHeldReg*(g: var CodeGen): bool =
+  ## Free one callee-saved register for `pickHeldReg` by releasing held
+  ## state: an orphan first (already forgotten, cheapest), else one live
+  ## entry. Returns false when nothing is held. Called only at
+  ## materialization points (straight-line emission), never at labels.
+  if g.gAddrOrphans.len > 0:
+    let r = g.gAddrOrphans[^1]
+    g.gAddrOrphans.setLen(g.gAddrOrphans.len - 1)
+    g.unbindTemp(r)
+    return true
+  var victim = NoSymId
+  var found = false
+  for k in g.gAddrRegs.keys:
+    victim = k; found = true; break
+  if found: g.releaseHeldGlobal(victim)
+  found
+
+proc dropAllHeldGlobals*(g: var CodeGen) =
+  ## Every held global address dies at a label — the `killAllMirrors` rule
+  ## applied to addresses: a register loaded on one predecessor path was
+  ## never loaded on another. Access counts survive (they only gate WHEN to
+  ## materialize); the first access after the label re-materializes. The
+  ## registers stay bound (orphaned, see `dropHeldGlobal`) — releasing them
+  ## at the label itself is the miscompile the first redo shipped.
+  if g.gAddrRegs.len == 0: return
+  var names: seq[SymId] = @[]
+  for k in g.gAddrRegs.keys: names.add k
+  for n in names: g.dropHeldGlobal(n)
+
 proc emLab*(g: var CodeGen; name: SymId) =
   ## THE control-flow invalidation point for the store-forwarding mirrors: what a
   ## register holds at a label does not follow from the instructions above it —
@@ -1148,6 +1199,7 @@ proc emLab*(g: var CodeGen; name: SymId) =
   ## of a survey: arkham emits no merge point that is not a label. (The one
   ## exception is `(loop …)`, whose back edge nifasm emits internally.)
   g.killAllMirrors()
+  g.dropAllHeldGlobals()
   g.ab.tree LabA64: g.ab.symDef name        # (lab :L)
 
 proc nonZeroTo01*(g: var CodeGen; r: Reg) =
@@ -1379,6 +1431,14 @@ proc takeHeld*(g: var CodeGen; what: string; canSpill = false): Location =
       g.releaseStaleName(cs)
       g.pickedRegs.incl cs
       return regLoc(cs, ScalarSlot, isTemp = true)
+  if g.reclaimHeldReg():
+    # Orphaned/forgotten held-global registers are still bound; reclaiming
+    # one frees a survivor for this pick (the aggregate-global exhaustion
+    # the held cache must never cause in an init proc).
+    let r = g.pickHeldReg()
+    if r != NoReg:
+      g.pickedRegs.incl r
+      return regLoc(r, ScalarSlot, isTemp = true)
   if canSpill:
     let nm = g.mintSpillName("held")
     g.declSpillSlot(nm, ScalarSlot, isFloat = false)
@@ -1409,7 +1469,8 @@ proc tryTakeHeld*(g: var CodeGen): Location =
   ## register exactly as `takeHeld` does — the `pickedRegs` flag is what closes the
   ## reserve→bind gap, and dropping it lets the very next pick hand the same register
   ## out from under the value this one is holding.
-  let r = g.pickHeldReg()
+  var r = g.pickHeldReg()
+  if r == NoReg and g.reclaimHeldReg(): r = g.pickHeldReg()
   if r == NoReg: return dontCare
   g.pickedRegs.incl r
   result = regLoc(r, ScalarSlot, isTemp = true)

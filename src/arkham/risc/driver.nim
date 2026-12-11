@@ -67,6 +67,9 @@ proc genProc(g: var CodeGen; info: ProcInfo) =
   g.isEntryProc = info.isEntry
   g.rb.resetProc(); g.aliasToDecl.clear()
   g.loopEnds = @[]
+  g.gAddrRegs = initTable[SymId, (Reg, SymId)]()
+  g.gAddrCounts = initCountTable[SymId]()
+  g.gAddrOrphans = @[]
   g.savedHomes.clear()
   block:
     var rc = info.decl
