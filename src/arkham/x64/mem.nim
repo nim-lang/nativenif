@@ -247,9 +247,10 @@ proc globalFoldsIntoAccess*(g: var CodeGen; name: SymId; load: bool;
   if not g.globalIsGvarSlot(name): return false
   var t = resolveType(g.prog, g.globalDeclType(name))
   let s = typeToSlot(t)
-  result = s.cls in {AInt, AUInt, ABool} and s.size in [1, 4, 8] and
-           (not load or s.size != 1 or
-            (s.cls in {AUInt, ABool} and int(reg) < 8))
+  if s.cls notin {AInt, AUInt, ABool}: return false
+  result = s.size in [4, 8] or
+           (s.size == 1 and
+            (not load or (s.cls in {AUInt, ABool} and int(reg) < 8)))
 
 proc emTvarAddr*(g: var CodeGen; dest: Reg; name: SymId) =
   ## `dest ← &threadvar` — THIS thread's block address plus the tvar's FS offset.
