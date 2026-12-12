@@ -287,11 +287,13 @@ proc isAsmGlobal(g: var CodeGen; c: Cursor): bool =
 proc asmGlobalAccess(g: var CodeGen; glob: Cursor; reg: Reg; load: bool) =
   ## `x = g` / `g = x`: ONE instruction, the RIP-relative `mov` nifasm calls
   ## `(gload …)`/`(gstore …)`. A global that does not fold into the access (not
-  ## a 4- or 8-byte integer or pointer) would need its address in a register
+  ## a 4- or 8-byte integer or pointer, nor a byte `globalFoldsIntoAccess` takes
+  ## for this register and direction) would need its address in a register
   ## first, which `.assembler` does not invent: take `addr g` into one yourself.
-  if not g.globalFoldsIntoAccess(glob.symId):
+  if not g.globalFoldsIntoAccess(glob.symId, load, reg):
     lengError glob, "an `.assembler` body reads and writes a global only when it " &
-              "is a 4- or 8-byte integer or pointer; for anything else load " &
+              "is a 4- or 8-byte integer or pointer (or a byte whose access is " &
+              "still one instruction); for anything else load " &
               "`addr` of it into a register and go through that", g.asmInfo
   g.ab.tree (if load: GloadX64 else: GstoreX64):
     g.emReg reg

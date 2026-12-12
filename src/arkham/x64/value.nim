@@ -170,7 +170,7 @@ proc scalarMemMov(g: var CodeGen; loc: Location; reg: Reg; load: bool) =
         if load: (g.emReg reg; g.ab.sym loc.name)
         else:    (g.ab.sym loc.name; g.emReg reg)
   of Glob:
-    if g.globalFoldsIntoAccess(loc.name):
+    if g.globalFoldsIntoAccess(loc.name, load, reg):
       # The address folds INTO the access: one RIP-relative `mov` instead of an
       # `(lea T &g)` and a `(mov D (mem T))`, and no staging register at all — which
       # is the half that matters inside an address computation that has already spent
@@ -619,6 +619,17 @@ proc emitBitBuiltin(g: var CodeGen; argCurs: seq[Cursor]; builtin: string) =
     g.movReg(RAX, ar)
     g.ab.tree BswapX64: (g.emReg RAX; g.ab.intLit 32)
     g.ab.tree ShrX64: (g.emReg RAX; g.ab.intLit 16)
+  of "__builtin_popcountll":
+    g.ab.tree PopcntX64: (g.emReg RAX; g.emReg ar; g.ab.intLit 64)
+  of "__builtin_popcount":
+    g.ab.tree PopcntX64: (g.emReg RAX; g.emReg ar; g.ab.intLit 32)
+  of "__builtin_clzll", "__builtin_clz":
+    # BSR gives the index of the highest set bit; CLZ is (W-1) - BSR, which for
+    # a power-of-two W is BSR xor (W-1). The same lowering as ClzOp, including
+    # the C `x == 0` undefined case.
+    let bits = if builtin == "__builtin_clzll": 64 else: 32
+    g.ab.tree BsrX64: (g.emReg RAX; g.emReg ar)
+    g.ab.tree XorX64: (g.emReg RAX; g.ab.intLit(bits - 1))
   else:
     raiseAssert "arkham x64n: bit builtin not yet implemented: " & builtin
 
@@ -983,7 +994,10 @@ proc prematLval*(g: var CodeGen; c: Cursor; asBase = false; hint = NoReg;
       let atPos = cursorToPosition(g.buf[], c)
       var cc = c
       cc.into:
+        var idxPeek = cc; skip idxPeek
+        let clob = g.sealIndexClobbers(idxPeek)         # an emit-time base staging pick
         g.prematLval(cc, asBase = true, hint = hint); skip cc   # base IS indexed by THIS at
+        g.plan.unseal clob
         if cc.kind notin {IntLit, UIntLit}:             # register index → its reg
           g.prematAddrVal(cc)                           # follow steals
         while cc.hasMore: skip cc
@@ -992,7 +1006,10 @@ proc prematLval*(g: var CodeGen; c: Cursor; asBase = false; hint = NoReg;
       let patPos = cursorToPosition(g.buf[], c)
       var cc = c
       cc.into:
+        var idxPeek = cc; skip idxPeek
+        let clob = g.sealIndexClobbers(idxPeek)         # a spilled pointer's reload
         g.prematAddrVal(cc)                             # the pointer → its register (follow steals)
+        g.plan.unseal clob
         skip cc
         if cc.kind notin {IntLit, UIntLit}:             # register index → its reg
           g.prematAddrVal(cc)                           # follow steals
@@ -2107,7 +2124,7 @@ proc genStore*(g: var CodeGen; rhs: Cursor; dst: Location) =
           g.ab.sym dst.name
           g.emReg v.r
     of Glob:                                             # &g into a transient, then store
-      if g.globalFoldsIntoAccess(dst.name):
+      if g.globalFoldsIntoAccess(dst.name, false, v.r):
         g.ab.tree GstoreX64: (g.emReg v.r; g.ab.sym g.prog.gvarRefName(dst.name))
         if glbStaging != NoReg: g.giveBack glbStaging
         elif v.isTemp: g.unbindTemp(v.r)
@@ -2448,8 +2465,12 @@ proc emitBin*(g: var CodeGen; c: Cursor; dest: var Location) =
     # A deferred lhs memory operand is read at placement time, AFTER the rhs: a
     # variable shift has moved its count into rcx by then, so an address that reads
     # rcx is loaded now instead.
+    # Nor is it deferred when computing that address itself runs a variable shift:
+    # that writes cl over the count.
     lLoc = g.leafLoc(lhsC, lhsMem,
-                   not (varShift and g.exprReadsReg(lhsC, g.md.shiftCountReg)), lDeferred)
+                   not (varShift and
+                        (g.exprReadsReg(lhsC, g.md.shiftCountReg) or
+                         g.md.shiftCountReg in g.fixedRegsClobberedBy(lhsC))), lDeferred)
   else:
     # A computed lhs accumulates: straight into the pinned dest when the rhs is a
     # leaf that does not read it (and the dest is not the shift-count register a
@@ -2482,6 +2503,7 @@ proc emitBin*(g: var CodeGen; c: Cursor; dest: var Location) =
     lLoc = safe
   var rLoc = dontCare
   var rDeferred = false
+  var countSealed: set[Reg] = {}
   if varShift:
     # x86 variable shift: the count must be in cl. A live bound TEMP there is a real
     # hazard; a (`ShiftRegOk`) HOME is interval-proved dead at every variable shift,
@@ -2494,6 +2516,13 @@ proc emitBin*(g: var CodeGen; c: Cursor; dest: var Location) =
     g.releaseStaleName(g.md.shiftCountReg)
     rLoc = regLoc(g.md.shiftCountReg, ScalarSlot)
     g.emitValue(rhsC, rLoc)
+    # The count now lives in cl, unbound, until the shift reads it. What runs in
+    # between — the result's staging, a deferred lhs address (`a[i div 24] shr
+    # (i mod 24)`: the magic division's multiplier) — picks scratch registers and
+    # would take rcx as free. Sealed until the op is emitted.
+    if not g.plan.isSealed(g.md.shiftCountReg):
+      countSealed = {g.md.shiftCountReg}
+      g.plan.seal countSealed
   elif rhsLeaf:
     # A deferred rhs memory operand folds into the op, which runs AFTER the lhs is
     # placed into the result register — so it must not read a pinned dest.
@@ -2580,6 +2609,7 @@ proc emitBin*(g: var CodeGen; c: Cursor; dest: var Location) =
     var rtc2 = resTypeC
     g.bindTemp(rD, slotOf(g.prog, rtc2))
   if rdSeal: g.plan.unseal {rD}
+  g.plan.unseal countSealed
   if rDeferred: g.freeLvalTemps(rhsC)                    # the deferred fold's picks
   elif not reusedRhs: g.freeVal(rLoc)                    # freeVal frees only temps
   if lDeferred: g.freeLvalTemps(lhsC)
@@ -2634,22 +2664,31 @@ proc emitDivByMagic(g: var CodeGen; divC: Cursor; dval: int64;
   if absD <= 2'u64 or (absD and (absD - 1'u64)) == 0'u64: return false
   if signed and dval == low(int64): return false
   let m = if signed: signedDivMagic(dval) else: unsignedDivMagic(ud)
+  let acc = g.md.intRetReg                              # rax: dividend, then quotient
+  let hiR = g.md.divRemReg                              # rdx: the high half of the product
+  # The dividend is still needed after `mul` overwrites rax: by the fixups and
+  # by the remainder. The unsigned no-add quotient alone does without it.
+  let keepN = signed or m.add or wantRem
+  # Both picks below are off rax and rdx. When the register file cannot supply
+  # them (a deep address chain, `ARKHAM_STRESS=2`), `idiv` is the lowering that
+  # copes: its divisor may sit in a stack slot.
+  if g.stagingFreeNow({acc, hiR}) < (if keepN: 2 else: 1): return false
   result = true
   # The dividend (kept for the fixups and the remainder) and the 64-bit
   # multiplier, which `mul` only takes from a register, are live at once.
   g.bridgeStep("a magic division", bdTwoInRegs)
-  let acc = g.md.intRetReg                              # rax: dividend, then quotient
-  let hiR = g.md.divRemReg                              # rdx: the high half of the product
   var aD = regLoc(acc, ScalarSlot)
   g.emitValue(divC, aD)                                 # dividend → rax
-  # The dividend is still needed after `mul` overwrites rax: by the fixups and
-  # by the remainder. The unsigned no-add quotient alone does without it.
-  let keepN = signed or m.add or wantRem
+  # Both picks are read after `mul`, which writes rdx as well as rax: neither
+  # may land there (a dividend copy in rdx was the high half by the remainder).
+  let hiSealed = {hiR} - g.plan.sealed
+  g.plan.seal hiSealed
   var nR = NoReg
   if keepN:
     nR = g.pickStagingSealed("a magic-division dividend", ScalarSlot, avoid = acc)
     g.movReg(nR, acc)
   let mR = g.pickStagingSealed("a magic-division multiplier", ScalarSlot, avoid = acc)
+  g.plan.unseal hiSealed
   g.movImm(mR, cast[int64](m.magic))
   # `mul` writes rdx:rax without naming them, like `idiv`: the value in rax is
   # the dividend being consumed, rdx is proved free above.
@@ -5093,19 +5132,23 @@ proc emitInstr*(g: var CodeGen; c: Cursor; dest: var Location) =
     var i = 0
     for a in argCurs:
       if i >= row.evaluatedOperands: break      # trailing memory-order knobs: never evaluated
-      var d =
-        if (row.tie >= 0 and i != row.tie) or atomicValueMayBeImm(tgt.op, i):
-          regOrImm(g.exprSlot(a))
-        else:
-          g.instrOperandInPlace(a, written)
-      if d.kind == Undef:
-        # An in-place row `mov`s operand 0 INTO the result register below, so the
-        # two bindings have to agree on type. Taking the operand at the
-        # expression's own slot types a bare literal `(i 64)`, and `bswap`'s
-        # `(mov `x.8 `tmp33.0)` into a `(u 32)` local is a mismatch nifasm rejects.
-        let slot = if i == 0 and inPlace and res.kind == InReg: res.typ
-                   else: g.exprSlot(a)
-        d = g.takeInstrReg(slot)
+      var d: Location
+      if i == 0 and inPlace and res.kind == InReg:
+        # Operand 0 of an in-place row is `emitBin`'s lhs: the ACCUMULATOR. A
+        # leaf is not materialized — it stays a location, and the one `place`
+        # below seeds the result from it, which is nothing at all when the leaf
+        # already lives there (`x = bswap(x)`). A computed operand accumulates
+        # straight into the result: the only other operand an in-place row has
+        # is `rol`/`ror`'s immediate count, which cannot read it.
+        d = if g.isFoldableLeaf(a) or isImmLeaf(a): dontCare else: res
+      else:
+        d =
+          if (row.tie >= 0 and i != row.tie) or atomicValueMayBeImm(tgt.op, i):
+            regOrImm(g.exprSlot(a))
+          else:
+            g.instrOperandInPlace(a, written)
+        if d.kind == Undef:
+          d = g.takeInstrReg(g.exprSlot(a))
       g.emitValue(a, d)
       g.plan.planAtEmitTime(cursorToPosition(g.buf[], a), d)
       ops.add d

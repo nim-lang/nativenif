@@ -17,6 +17,18 @@ const
     ## What `runProgram` reports for a killed child, following `timeout(1)`. No fixture
     ## expects it (`.exitcode` files hold small values), so it always reads as a failure.
 
+const
+  popcountA64 = intrinsics.tgA64 in
+                intrinsics.IntrinsicRows[intrinsics.PopcountOp].targets
+    ## The portable `Popcount` fixture is gated on the SHARED intrinsic table, not
+    ## on this checkout's emitter having the code: nativenif's CI checks out the
+    ## default branch of nimony, so a target row that has not merged yet must keep
+    ## the fixture out of the run instead of turning the whole pass red.
+  popcountThumbM = intrinsics.tgThumbM in
+                   intrinsics.IntrinsicRows[intrinsics.PopcountOp].targets
+  popcountRv32 = intrinsics.tgRv32 in
+                 intrinsics.IntrinsicRows[intrinsics.PopcountOp].targets
+
 proc runProgram(exe: string; args: openArray[string] = [];
                 timeoutMs = runTimeoutMs): tuple[output: string, exitCode: int] =
   ## `execCmdEx` for a *generated program*, with a deadline. Miscompiled code loops
@@ -160,13 +172,11 @@ const arkhamA64Unsupported: seq[string] = @[
   # corpus pins the web back end's handling (wasm + JS), which carries it for
   # hand-written fixtures. See `arkhamKnownUnsupported`.
   "eh_onerr",
-  # `bintrin`'s two `Popcount` rows. The `Ctz`/`Clz` rows lower on a64 (and the
-  # portable `intrinsics` covers those anyway); what a64 has no row for is the
-  # population count, which the backend refuses by design — "guard the call with
-  # a `when`" (doc/intrinsics.md). One fixture per intrinsic *group* was the
-  # cheaper corpus, so the group is quarantined for its one missing row.
+  # `bintrin` also exercises the C `__builtin_ctz` path, which the AArch64
+  # backend refuses until the ctz builtin lowering lands. Its portable
+  # `Popcount` rows have their own fixture below.
   "bintrin",
-]
+] & (if popcountA64: @[] else: @["popcount_intrinsic"])
 
 const arkhamX64Unsupported: seq[string] = @[
   # The mirror of `arkhamA64Unsupported`: a fixture whose `{.register: "…".}`
@@ -674,6 +684,17 @@ proc buildToolchain() =
   # `typeToSlot` calls passing an argument its callee no longer took, and the
   # backend simply did not compile.
   exec "nim c --hints:off src/jorogumo/jorogumo.nim"
+  exec "nim c --hints:off -o:bin/ghast src/ghast/ghast.nim"
+
+proc ghastTests() =
+  ## ghast (Leng -> SPIR-V): a proc with a parameter and a local, and a kernel
+  ## with a buffer parameter.
+  let spv = "bin" / "ghast_param.spv"
+  exec quoteShell(("bin" / "ghast").addFileExt(ExeExt)) & " " &
+       quoteShell("tests" / "ghast_param.c.nif") & " " & quoteShell(spv)
+  let text = readFile(spv)
+  doAssert "%x = OpFunctionParameter %int32" in text
+  doAssert "%buf = OpVariable" in text
 
 proc requiredExe(name, what: string): string =
   ## `findExe` for a runner a suite needs, with one extra job.
@@ -712,7 +733,8 @@ const webUnsupported: seq[string] = @[
   "err_cmov_imm",
   "err_a64_adcs_no_carry", "err_a64_csel_after_loop", "err_a64_mem_arith",
   "err_a64_narrow_shl", "err_a64_adds_imm",
-  "intrinsics", "intrinsics_x64", "naked_stacktrace_x64", "volatile_access",
+  "intrinsic_inplace", "intrinsics", "intrinsics_x64", "naked_stacktrace_x64",
+  "volatile_access",
   # 2. Pointer arithmetic, refused by arkham's own rule (`checkArithResultType`).
   "err_aptr_arith", "err_ptr_arith",
   # 3. Not whole programs. The `mod_*` fixtures are foreign helper MODULES that
@@ -1228,6 +1250,8 @@ proc arkhamQemuTests() =
 # leaves the next one needing these, and not every suite here can skip.
 buildToolchain()
 
+ghastTests()
+
 # The web back end: host-independent (node is the only runner it needs), so
 # it runs everywhere in the matrix rather than only where native output executes.
 webTests()
@@ -1385,6 +1409,7 @@ when defined(linux) and defined(amd64):
   # Sub-width register ALU via explicit `(cast (u N) (reg))`: 32-bit ops
   # zero-extend, 8/16-bit ops preserve the upper bits, flags at the operation
   # width, shift counts masked to it, REX-sensitive byte registers (sil/r14b).
+  # First: a `u` literal immediate is its 64-bit pattern.
   execRun "tests/alu_subwidth"
   # Sized mem±reg ALU (32/8-bit add/or into a cast-typed slot; reg += mem32)
   # and rotate-by-CL.
@@ -1976,6 +2001,7 @@ proc rv32CodegenTests() =
   for file in walkFiles("tests/arkham_rv32/*.c.nif"):
     let base = file.extractFilename.changeFileExt("").changeFileExt("")
     if base.startsWith("err_"): continue          # rejection fixtures; see below
+    if base == "popcount_intrinsic" and not popcountRv32: continue
     inc native
     let asmNif = "tests" / "arkham_rv32" / (base & ".asm.nif")
     let elf = "tests" / "arkham_rv32" / (base & ".elf")
@@ -2006,6 +2032,116 @@ proc rv32CodegenTests() =
        rv32Quarantine.len, " quarantined — see tests/arkham_rv32/README.md), plus ",
        native, " RV32-native"
 
+
+proc rv32ZbbTests() =
+  ## The shared 32/64-bit popcount fixture on RV32, twice: the baseline
+  ## RV32IMAFD run must use the SWAR fallback, and `--feature:zbb` must select
+  ## `cpop` and run on a QEMU CPU that has the extension. The clz and ctz
+  ## fixtures then check both directions too: baseline selects the SWAR
+  ## fallback, Zbb selects `clz`.
+  let qemu = requiredExe(rv32Qemu, "the RV32 bit-builtin tests")
+  if qemu.len == 0:
+    echo rv32Qemu, " not found - skipping the RV32 bit-builtin tests"
+    return
+  let arkhamExe = ("bin" / "arkham").addFileExt(ExeExt)
+  let nifasmExe = ("bin" / "nifasm").addFileExt(ExeExt)
+  for zbb in [false, true]:
+    let label = if zbb: "Zbb" else: "baseline"
+    let stem = "tests" / "arkham_rv32" / ("popcount_" & label)
+    let asmNif = stem & ".asm.nif"
+    let elf = stem & ".elf"
+    let feature = if zbb: " --feature:zbb" else: ""
+    let (ao, ac) = execCmdEx(quoteShell(arkhamExe) &
+      " --os:embedded --cpu:riscv32" & feature & " -o:" & quoteShell(asmNif) &
+      " " & quoteShell("tests" / "arkham" / "popcount_builtins.c.nif"))
+    if ac != 0:
+      quit "FAILURE (RV32 " & label & " codegen)\n" & ao
+    let hasCpop = "(cpop" in readFile(asmNif)
+    if hasCpop != zbb:
+      quit "FAILURE (RV32 " & label & " codegen): cpop selection was " & $hasCpop
+    let (no, nc) = execCmdEx(quoteShell(nifasmExe) & " -o:" & quoteShell(elf) &
+                             " " & quoteShell(asmNif))
+    if nc != 0:
+      quit "FAILURE (RV32 " & label & " assemble)\n" & no
+    var args: seq[string] = @[]
+    for a in rv32Args: args.add a
+    args.add elf
+    if zbb:
+      args.add "-cpu"
+      args.add "rv32,zbb=on"
+    let (output, code) = runProgram(qemu, args)
+    if code == timeoutExitCode:
+      quit "FAILURE (TIMEOUT) RV32 " & label & " popcount\n" & output
+    if code != 72:
+      quit "FAILURE (RV32 " & label & " popcount): exit code " & $code &
+           ", expected 72\n" & output
+    removeFile asmNif
+    removeFile elf
+  for zbb in [false, true]:
+    let label = if zbb: "Zbb" else: "baseline"
+    let stem = "tests" / "arkham_rv32" / ("clz_" & label)
+    let asmNif = stem & ".asm.nif"
+    let elf = stem & ".elf"
+    let feature = if zbb: " --feature:zbb" else: ""
+    let (ao, ac) = execCmdEx(quoteShell(arkhamExe) &
+      " --os:embedded --cpu:riscv32" & feature & " -o:" & quoteShell(asmNif) &
+      " " & quoteShell("tests" / "arkham" / "clz_builtins.c.nif"))
+    if ac != 0:
+      quit "FAILURE (RV32 " & label & " clz codegen)\n" & ao
+    let hasClz = "(clz" in readFile(asmNif)
+    if hasClz != zbb:
+      quit "FAILURE (RV32 " & label & " clz codegen): clz selection was " & $hasClz
+    let (no, nc) = execCmdEx(quoteShell(nifasmExe) & " -o:" & quoteShell(elf) &
+                             " " & quoteShell(asmNif))
+    if nc != 0:
+      quit "FAILURE (RV32 " & label & " clz assemble)\n" & no
+    var args: seq[string] = @[]
+    for a in rv32Args: args.add a
+    args.add elf
+    if zbb:
+      args.add "-cpu"
+      args.add "rv32,zbb=on"
+    let (output, code) = runProgram(qemu, args)
+    if code == timeoutExitCode:
+      quit "FAILURE (TIMEOUT) RV32 " & label & " clz\n" & output
+    if code != 85:
+      quit "FAILURE (RV32 " & label & " clz): exit code " & $code &
+           ", expected 85\n" & output
+    removeFile asmNif
+    removeFile elf
+  for zbb in [false, true]:
+    let label = if zbb: "Zbb" else: "baseline"
+    let stem = "tests" / "arkham_rv32" / ("ctz_" & label)
+    let asmNif = stem & ".asm.nif"
+    let elf = stem & ".elf"
+    let feature = if zbb: " --feature:zbb" else: ""
+    let (ao, ac) = execCmdEx(quoteShell(arkhamExe) &
+      " --os:embedded --cpu:riscv32" & feature & " -o:" & quoteShell(asmNif) &
+      " " & quoteShell("tests" / "arkham" / "ctz_builtins.c.nif"))
+    if ac != 0:
+      quit "FAILURE (RV32 " & label & " ctz codegen)\n" & ao
+    let hasClz = "(clz" in readFile(asmNif)
+    if hasClz != zbb:
+      quit "FAILURE (RV32 " & label & " ctz codegen): clz selection was " & $hasClz
+    let (no, nc) = execCmdEx(quoteShell(nifasmExe) & " -o:" & quoteShell(elf) &
+                             " " & quoteShell(asmNif))
+    if nc != 0:
+      quit "FAILURE (RV32 " & label & " ctz assemble)\n" & no
+    var args: seq[string] = @[]
+    for a in rv32Args: args.add a
+    args.add elf
+    if zbb:
+      args.add "-cpu"
+      args.add "rv32,zbb=on"
+    let (output, code) = runProgram(qemu, args)
+    if code == timeoutExitCode:
+      quit "FAILURE (TIMEOUT) RV32 " & label & " ctz\n" & output
+    if code != 137:
+      quit "FAILURE (RV32 " & label & " ctz): exit code " & $code &
+           ", expected 137\n" & output
+    removeFile asmNif
+    removeFile elf
+  echo "6 / 6 RV32 bit-builtin tests successful"
 
 const rv32StressLevel = 2
   ## `ARKHAM_STRESS=k` for the RV32 pass below. TWO, and the number is
@@ -2650,8 +2786,8 @@ const cortexMUnsupported: seq[string] = @[
   # reach that path. The fixture pins the web back end's copy semantics.
   "aggarg",
   # `bintrin` exercises the portable `Ctz`/`Clz`/`Popcount` rows, and this core
-  # refuses `Ctz` by name ("guard the call with a `when`"), as a64 does
-  # `Popcount` (see `arkhamA64Unsupported`).
+  # refuses the portable `Ctz` row by name ("guard the call with a `when`"). Its
+  # `Popcount` rows have a fixture of their own.
   "bintrin",
 
   # ── 64-bit intrinsics ───────────────────────────────────────────────────────
@@ -2663,7 +2799,7 @@ const cortexMUnsupported: seq[string] = @[
   # `tests/arkham_m/atomics` covers every row at 32 bits. The overflow-checked
   # 64-bit multiply wants `smulh`, which does not exist here.
   "atomic", "atomic2", "atomic_cas", "atomic_cas_regpressure",
-  "intrinsics", "intrinsics_x64",
+  "intrinsic_inplace", "intrinsics", "intrinsics_x64",
   "mul_overflow", "mul_overflow_pow2",
 
   # ── register pressure ───────────────────────────────────────────────────────
@@ -2725,7 +2861,7 @@ const cortexMUnsupported: seq[string] = @[
   # and its labels (planetis-m/nimony-bugs-llms#233): two labels that differ only
   # in the high word are taken (exit 242, not 42).
   "case_suffixed_labels",
-]
+] & (if popcountThumbM: @[] else: @["popcount_intrinsic"])
 
 proc arkhamCortexM64Tests() =
   ## The FULL `tests/arkham/` corpus — the 64-bit one — compiled for Cortex-M and
@@ -2855,6 +2991,7 @@ thumb2SelfTest()
 rv32SelfTest()
 rv32AsmTests()
 rv32CodegenTests()
+rv32ZbbTests()
 rv32RejectionTests()
 rv32StressTests()
 rv32StressTests(moves = "late")
@@ -2952,13 +3089,13 @@ when defined(linux) and defined(amd64):
 const arkhamDarwinAssembleKnown: seq[string] = @[
   "assembler_x64", "assembler_calls_x64", "naked_noreturn_x64", "intrinsics_x64", "naked_stacktrace_x64",   # x86-64-pinned
   # This pass consults only its own list — it is the one that does not honour
-  # `arkhamA64Unsupported`, and the two stems quarantined there for a MISSING
+  # `arkhamA64Unsupported`, and the stems quarantined there for a MISSING
   # CONSTRUCT (not a Darwin gap) have to be named here too or they read as new
   # AArch64 breakage: `onerr`, which no arkham backend lowers
-  # (`arkhamKnownUnsupported`), and `bintrin`'s `Popcount` rows, which AArch64
-  # refuses by design.
+  # (`arkhamKnownUnsupported`), and `bintrin`'s C `__builtin_ctz` call, which
+  # the AArch64 backend refuses until that builtin lowering lands.
   "eh_onerr", "bintrin",
-]
+] & (if popcountA64: @[] else: @["popcount_intrinsic"])
 proc arkhamDarwinAssembleTests() =
   let arkham = ("bin" / "arkham").addFileExt(ExeExt)
   let nifasm = ("bin" / "nifasm").addFileExt(ExeExt)

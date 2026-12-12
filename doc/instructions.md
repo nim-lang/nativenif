@@ -7,8 +7,8 @@ the authoritative list of what exists.
 
 The `Enums` column names the Nim enums a tag becomes a member of, and thereby
 which target it belongs to: `X64Inst` (x86-64), `A64Inst` (AArch64), `MInst`
-(Thumb-2 / Cortex-M), `RvInst` (RV32IMAFD), `AvrInst` (AVR / avr5), or several of them for the
-cross-target vocabulary. This table is the input to
+(Thumb-2 / Cortex-M), `RvInst` (RV32IMAFD, plus the opt-in Zbb rows `cpop` and `clz`),
+`AvrInst` (AVR / avr5), or several of them for the cross-target vocabulary. This table is the input to
 `tools/gen_instructions.nim`, which generates `src/nifasm/core/tags.nim` (the tag
 ids) and `src/nifasm/core/model.nim` (the enums). Both are generated — edit this file, not
 them, and regenerate from the repository root:
@@ -19,11 +19,13 @@ nim c tools/gen_instructions.nim && ./tools/gen_instructions doc/instructions.md
 
 ## RV32 and the tags it does not have
 
-RV32 mints no register spellings and, so far, no mnemonics: every `RvInst` and
-`RvReg` member above comes from a row that already named another target. That is
-not thrift, it is the property that makes the target cheap to add — a row gaining
-a *second* enum keeps its position in `genTags`' ordering, so the whole table's
-tag ids are unmoved by this target's existence.
+RV32 mints no register spellings and, apart from the opt-in `(cpop …)`, no
+mnemonics: every shared `RvInst` and `RvReg` member above comes from a row that
+already named another target. That is not thrift, it is the property that makes
+the target cheap to add — a row gaining a *second* enum keeps its position in
+`genTags`' ordering, so the whole table's tag ids are unmoved by this target's
+existence. `(cpop …)` is the one RV32-only row, which is why it lives at the end
+of the late block.
 
 The register file is AArch64's, reinterpreted. `(x0)`..`(x30)` are RISC-V's
 `x0`..`x30`, `(sp)` is `x2`, and `x31` is simply not mapped — 31 slots already
@@ -34,10 +36,15 @@ already emits from a width. Deliberately **not** RISC-V's ABI names: `s0`..`s11`
 are integer saved registers there, and one tag meaning two different register
 *files* is a worse hazard than one meaning two machines.
 
-These rows are still outstanding, each waiting on a decision the encoder has to
-make first rather than on transcription. (Written as a list and not as a table
-because `gen_instructions` reads *every* line beginning with `|` as a tag row —
-a second table anywhere in this file is parsed as vocabulary.)
+`(cpop D S)` and the shared `(clz D S N)` row are gated: the default
+`embedded/riscv32` target is RV32IMAFD, and Arkham selects the native
+instructions only when `--feature:zbb` says the target has Zbb. Baseline RV32
+uses the software clz fallback for `__builtin_clz` and for the clz half of
+`__builtin_ctz`; the assembler row itself is still an opt-in Zbb encoding. The
+rows still outstanding each wait on a decision the encoder has to make first
+rather than on transcription. (Written as a list
+and not as a table because `gen_instructions` reads *every* line beginning with
+`|` as a tag row — a second table anywhere in this file is parsed as vocabulary.)
 
 * **`(gload …)`, `(gstore …)`** — whether a global's address folds into the access
   that uses it. RISC-V spells the fold as an `auipc` carrying `%pcrel_hi` plus a
@@ -49,9 +56,11 @@ a second table anywhere in this file is parsed as vocabulary.)
   this question and are answered: RV32 mints `(lrw …)`/`(scw …)` rather than
   reusing them, because a second enum on an `A64Inst`-only row lifts it out of the
   late block and shifts every shared id after it.)
-* **`(clz …)`, `(rbit …)`, `(rev …)`** — Zbb. RV32I has no encoding for any of the
-  three, so this is a question about the baseline ISA rather than about a
-  spelling.
+* **`(rbit …)`, `(rev …)`** — Zbb. RV32I has no encoding for either, so this is
+  a question about the baseline ISA rather than about a spelling. `(clz …)` is
+  the same Zbb instruction and its shared row now names `RvInst`; RV32 accepts
+  only the 32-bit form, and Arkham emits the native row only with
+  `--feature:zbb` (the C builtin has a software fallback on the baseline).
 * **`(csellt …)` and the `csel*`/`cset*` family** — Zicond, also absent from the
   baseline. So `CondSelect` stays absent and a select lowers to the branch
   diamond Cortex-M already ships on.
@@ -589,7 +598,7 @@ a second table anywhere in this file is parsed as vocabulary.)
 | `(bswap D N)`         | X64Inst                     | reverse byte order of D in place; `N` is the operand size in bits (32 or 64) |
 | `(scope ...)`         | X64Inst, A64Inst, MInst, RvInst, AvrInst | statement block with a reclaimable stack-slot arena: `(s)` locals declared inside are freed at scope end so sibling scopes reuse the frame bytes |
 | `(popcnt D S N)`      | X64Inst                     | population count: D = number of set bits in S; `N` is the operand size in bits (32 or 64) |
-| `(clz D S N)`         | A64Inst, MInst | count leading zeros: D = number of leading zero bits of S; `N` is the operand size in bits (32 or 64) |
+| `(clz D S N)`         | A64Inst, MInst, RvInst | count leading zeros: D = number of leading zero bits of S; `N` is the operand size in bits (32 or 64). RV32 accepts only `N=32` and the Zbb encoding is selected only with `--feature:zbb` |
 | `(rbit D S N)`        | A64Inst, MInst | reverse bit order of S into D (with `clz` this is a count-trailing-zeros); `N` is the operand size in bits |
 | `(rev D S N)`         | A64Inst, MInst | reverse byte order of S into D; `N` is the operand size in bits (32 or 64) |
 | `(casejmp S T ...)`   | X64Inst                     | computed-goto case dispatch (`imul S,S,N; lea T,[rip+slots]; add T,S; jmp T`): the `(stmts ...)` children are the branch bodies, NOP-padded to the measured uniform slot size N, so no lookup table and no memory load. S holds the 0-based slot index; S and T are destroyed. Every branch must end in a terminating jump (the pad NOPs are never executed) and must not define a label at its very end |
@@ -762,3 +771,5 @@ a second table anywhere in this file is parsed as vocabulary.)
 | `(wrss S)`             | X64Inst | x86-64: `mov ss, S`. After a new GDT this one matters even in long mode: `iretq` reloads SS from the descriptor it names |
 | `(wrfs S)`             | X64Inst | x86-64: `mov fs, S`. Loading a selector may reset the FS base, so it comes BEFORE a base is set, never after |
 | `(wrgs S)`             | X64Inst | x86-64: `mov gs, S`. Same caveat as `(wrfs)` |
+| `(vpopcnt D S)`        | A64Inst | AdvSIMD population count of S's 16 bytes, reduced to a scalar in D's low byte (`cnt Vd.16b, Vn.16b` + `addv Bd, Vd.16b`). Bytes above a staged 32/64-bit value are zero, so the result is that value's popcount |
+| `(cpop D S)`           | RvInst | Zbb population count of S into D. Not part of the baseline RV32IMAFD target; Arkham emits it only when `--feature:zbb` is given |

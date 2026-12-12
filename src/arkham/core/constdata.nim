@@ -118,8 +118,20 @@ proc isConstScalarInit*(c: Cursor): bool =
     else: inc v                                        # descend to the wrapped value
   case v.kind
   of IntLit, UIntLit, CharLit, FloatLit: true
-  of TagLit: v.exprKind in {TrueC, FalseC, NilC}
+  of TagLit: v.exprKind in {TrueC, FalseC, NilC, InfC, NeginfC, NanC}
   else: false
+
+proc peelAggrConv(c: Cursor): Cursor =
+  ## An aggregate constant under a `(conv T …)`: sem wraps a constructor in the
+  ## conversion to its own (instantiated) type — `let b = some(10)` for a
+  ## generic sum type. A conversion between object types moves no bytes, so
+  ## the constant is the constructor inside.
+  result = c
+  while result.kind == TagLit and result.exprKind == ConvC:
+    var v = result
+    inc v; skip v                              # past the tag + target type
+    if v.kind == TagLit and v.exprKind in {AconstrC, OconstrC, ConvC}: result = v
+    else: break
 
 proc constAddrSym(c: Cursor): SymId =
   ## If `c` is a static-ADDRESS initializer — a bare symbol naming a proc or
@@ -158,6 +170,7 @@ proc isStaticConstInit(c: Cursor): bool =
   if c.kind == StrLit: return true
   if isConstScalarInit(c): return true
   if constAddrSym(c) != NoSymId: return true
+  let c = peelAggrConv(c)
   if c.kind == TagLit and c.exprKind in {AconstrC, OconstrC}:
     result = true
     var vc = c
@@ -201,6 +214,7 @@ proc constToBytes*(p: var Program; typ, val: Cursor; buf: var string;
   ## top-level caller must pass a `buf` that begins empty (the blob).
   let rt = resolveType(p, typ)
   if rt.kind != TagLit: raiseAssert "arkham const: unresolved type"
+  let val = peelAggrConv(val)
   case rt.typeKind
   of IT, UT, CT, BoolT, FT, EnumT:
     let (sz, _) = typeSizeAlign(p, rt)
@@ -239,31 +253,44 @@ proc constToBytes*(p: var Program; typ, val: Cursor; buf: var string;
     # layout (`aggrLayout`), found by NAME: a variant's constructor names only the
     # active branch's fields, so position says nothing. Fields it omits stay zero.
     # A trailing `flexarray` field (size 0) extends the bytes past the fixed part.
-    var oc = rt
-    oc.into:
-      # An inherited type's constant is not implemented: fail loudly.
-      if oc.kind == Symbol:
-        raiseAssert "arkham: object constant of an inherited type not yet supported"
-      while oc.hasMore: skip oc
     let startLen = buf.len
     let lay = aggrLayout(p, typ.symId)       # an object type is always named
     for i in 0 ..< typeSizeAlign(p, typ)[0]: buf.add '\0'
     var vc = val
     vc.into:
       skip vc                                # the constructed type
+      var posIdx = 0
       while vc.hasMore:
-        vc.into:                             # (kv field value)
-          let field = vc.symId; inc vc
-          var at = startLen
-          for f in lay:
-            if f.name == field: at = startLen + f.off
-          var fbuf = ""
-          var frel: seq[(int, SymId)] = @[]
-          constToBytes(p, fieldType(p, rt, field), vc, fbuf, frel)
-          while vc.hasMore: skip vc
-          while buf.len < at + fbuf.len: buf.add '\0'
-          for i in 0 ..< fbuf.len: buf[at + i] = fbuf[i]
-          for (o, s) in frel: relocs.add (at + o, s)
+        var value = vc
+        var valueType: Cursor
+        var at = startLen
+        if vc.kind == TagLit and vc.exprKind == OconstrC:
+          # A nested constructor initializes the base subobject at offset zero
+          valueType = sub(rt)
+          if valueType.kind != Symbol or sub(vc).kind != Symbol or
+              resolveType(p, sub(vc)).toUniqueId != resolveType(p, valueType).toUniqueId:
+            raiseAssert "arkham: nested object constant does not construct its base"
+        else:
+          var idx = posIdx
+          if vc.kind == TagLit and vc.substructureKind == KvU:
+            value = sub(vc)                  # (kv field value [depth])
+            let field = value.symId
+            inc value
+            idx = 0
+            while idx < lay.len and lay[idx].name != field: inc idx
+          else:
+            # A bare initializer names the next field in flattened layout order
+            inc posIdx
+          if idx >= lay.len: raiseAssert "arkham: no such field in object constant"
+          at += lay[idx].off
+          valueType = fieldType(p, rt, lay[idx].name)
+        var fbuf = ""
+        var frel: seq[(int, SymId)] = @[]
+        constToBytes(p, valueType, value, fbuf, frel)
+        while buf.len < at + fbuf.len: buf.add '\0'
+        for i in 0 ..< fbuf.len: buf[at + i] = fbuf[i]
+        for (o, s) in frel: relocs.add (at + o, s)
+        skip vc
   of UnionT:
     # A union CONSTANT names at most one member — `defaultvalues` skips the
     # siblings on purpose, because members share storage and a second designated
@@ -323,7 +350,7 @@ proc genGlobalInitValue*(g: var CodeGen; name: SymId; typ, val: Cursor; hasValue
   ## module's init proc (`lengcgen`'s `trToplevel`), so it reaches arkham as an
   ## ordinary statement and never as a gvar value. Say so rather than guess.
   if not hasValue: return
-  if val.kind == TagLit and val.exprKind in {AconstrC, OconstrC} and isZeroConst(val):
+  if (let z = peelAggrConv(val); z.kind == TagLit and z.exprKind in {AconstrC, OconstrC} and isZeroConst(z)):
     return                                   # all zero (an empty aconstr): stays `.bss`
   if isConstScalarInit(val):
     g.ab.intLit cast[int64](constScalarBits(g.prog, typ, val))

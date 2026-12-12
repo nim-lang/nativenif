@@ -226,6 +226,17 @@ proc emitSrai*(dest: var Bytes; rd, rs1: Register; sh: int) =
   assert sh >= 0 and sh < 32, "RV32 shift amount out of range: " & $sh
   dest.word encI(OpImm, 5, rn(rd), rn(rs1), int32(0x400 or sh))
 
+proc emitCpop*(dest: var Bytes; rd, rs1: Register) =
+  ## Zbb `cpop rd, rs1`. The unary operation is encoded in the OP-IMM major
+  ## opcode with funct3=1 and the fixed immediate 0x602, not as an R-type word.
+  dest.word encI(OpImm, 1, rn(rd), rn(rs1), 0x602)
+
+proc emitClz*(dest: var Bytes; rd, rs1: Register) =
+  ## Zbb `clz rd, rs1`: the same OP-IMM encoding as `cpop`, with the fixed
+  ## immediate 0x600. RV32 has no 64-bit register form; a 64-bit operand is
+  ## split by the caller.
+  dest.word encI(OpImm, 1, rn(rd), rn(rs1), 0x600)
+
 # ── RV32I: register-register ALU ────────────────────────────────────────────
 
 proc emitAdd*(dest: var Bytes; rd, rs1, rs2: Register) =
