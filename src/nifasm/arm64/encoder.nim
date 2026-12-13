@@ -868,6 +868,14 @@ proc emitFsub*(dest: var Bytes; rd, rn, rm: FloatRegister; single = false) =
 proc emitFmul*(dest: var Bytes; rd, rn, rm: FloatRegister; single = false) =
   dest.addUint32(fp2(0x1E600800'u32, single) or (encodeFReg(rm) shl 16) or (encodeFReg(rn) shl 5) or encodeFReg(rd))
 
+proc emitFmadd*(dest: var Bytes; rd, ra, rn, rm: FloatRegister;
+                negProd, negAdd, single = false) =
+  var base = 0x1F400000'u32
+  if negAdd: base = base or 0x00200000'u32   # o1: negate addend
+  if negProd != negAdd: base = base or 0x00008000'u32   # o2: product sign is o1 xor o2
+  dest.addUint32(fp2(base, single) or (encodeFReg(rm) shl 16) or
+    (encodeFReg(ra) shl 10) or (encodeFReg(rn) shl 5) or encodeFReg(rd))
+
 proc emitFdiv*(dest: var Bytes; rd, rn, rm: FloatRegister; single = false) =
   dest.addUint32(fp2(0x1E601800'u32, single) or (encodeFReg(rm) shl 16) or (encodeFReg(rn) shl 5) or encodeFReg(rd))
 

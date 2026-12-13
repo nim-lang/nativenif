@@ -624,6 +624,9 @@ and not as a table because `gen_instructions` reads *every* line beginning with
 | `(vfsub D A B)`       | A64Inst                     | vector fp subtract, lane-wise (D = A - B), arrangement as `vfadd` |
 | `(vfmul D A B)`       | A64Inst                     | vector fp multiply, lane-wise (D = A * B), arrangement as `vfadd` |
 | `(vfmla D A B)`       | A64Inst                     | vector fp fused multiply-add, lane-wise (D = D + A * B), arrangement as `vfadd` |
+| `(fmadd D A B)`       | A64Inst                     | scalar fp fused multiply-add (D = D + A * B), single rounding |
+| `(fmsub D A B)`       | A64Inst                     | scalar fp fused multiply-subtract (D = D - A * B), single rounding |
+| `(fnmsub D A B)`      | A64Inst                     | scalar fp fused multiply-subtract, negated addend (D = A * B - D), single rounding |
 | `(vdup D S)`          | A64Inst                     | broadcast lane 0 of S to every lane of D (`dup Vd.2d, Vn.d[0]` when d-spelled, `.4s/.s[0]` when s-spelled) |
 | `(veor D A B)`        | A64Inst                     | vector bitwise xor over all 16 bytes (`eor Vd.16b`); `(veor X X X)` zeroes X |
 | `(vaddv D S)`         | A64Inst                     | horizontal fp add of S's lanes into the scalar D (`faddp Dd, Vn.2d` when d-spelled; `faddp Vd.4s, Vn.4s, Vn.4s` + `faddp Sd, Vd.2s` when s-spelled) |

@@ -2611,6 +2611,52 @@ proc emitMod(g: var CodeGen; c: Cursor; dest: var Location) =
     g.storeReg(res, resStaging)
     g.dropBridge resStaging
   dest = res
+proc tryEmitFma(g: var CodeGen; lhsC, rhsC: Cursor; ek: LengExpr;
+                fslot: AsmSlot; dest: var Location): bool =
+  ## Fused multiply-add: `a*b + c`, `a*b - c`, `c - a*b` in one rounding
+  ## (A64 only). False leaves the generic path to emit both ops.
+  result = false
+  let mulLhs = lhsC.kind == TagLit and lhsC.exprKind == MulC
+  let mulRhs = rhsC.kind == TagLit and rhsC.exprKind == MulC
+  let (mulC, otherC) = if mulLhs: (lhsC, rhsC) else: (rhsC, lhsC)
+  if g.md.arch == Arm64 and ek in {AddC, SubC} and (mulLhs or mulRhs) and
+     slotOf(g.prog, g.getType(mulC)).size == fslot.size:
+    let tag =
+      if ek == AddC: FmaddA64
+      elif mulLhs: FnmsubA64          # a*b - c
+      else: FmsubA64                 # c - a*b
+    var maC, mbC: Cursor
+    var mc = mulC
+    mc.into:
+      skip mc
+      maC = mc; skip mc
+      mbC = mc
+      while mc.hasMore: skip mc
+    # Leaf operands only: tA value must survive mbC's evaluation, which a
+    # call inside it would clobber (volatile temps do not survive calls).
+    if g.foldableFloatLeaf(maC) and g.foldableFloatLeaf(mbC):
+      if dest.kind != InFReg: dest = g.takeFTmp(fslot)
+      if dest.kind == InFReg:
+        let fb = if fslot.size == 4: 32 else: 64
+        var tA = g.takeFTmp(fslot)
+        var tB = g.takeFTmp(fslot)
+        if tA.kind == InFReg and tB.kind == InFReg:
+          var dD = dest
+          dD.typ = fslot
+          g.emitFValue(otherC, dD)
+          if dest.isTemp and not g.rb.isBoundFTmp(dest.f): g.bindFTmp(dest.f, fb)
+          g.emitFValue(maC, tA)
+          if tA.isTemp and not g.rb.isBoundFTmp(tA.f): g.bindFTmp(tA.f, fb)
+          g.emitFValue(mbC, tB)
+          if tB.isTemp and not g.rb.isBoundFTmp(tB.f): g.bindFTmp(tB.f, fb)
+          g.ab.tree tag:
+            g.emFReg(dest.f, fb)
+            g.emFReg(tA.f, fb)
+            g.emFReg(tB.f, fb)
+          result = true
+        g.freeVal(tA)
+        g.freeVal(tB)
+
 proc emitFBin*(g: var CodeGen; c: Cursor; dest: var Location) =
   ## FUSED a64 float binary-arith (allocFBin's policy inline).
   let op = fbinInst(c.exprKind)
@@ -2625,6 +2671,7 @@ proc emitFBin*(g: var CodeGen; c: Cursor; dest: var Location) =
       rhsC = cc; skip cc
       while cc.hasMore: skip cc
   let lHome = (if lhsC.kind == Symbol: g.plan.locationOfSym(lhsC.symId, cursorToPosition(g.buf[], lhsC)) else: noLoc)
+  if g.tryEmitFma(lhsC, rhsC, ek, fslot, dest): return
   let swap = ek in {AddC, MulC} and g.foldableFloatLeaf(lhsC) and
              not g.foldableFloatLeaf(rhsC) and
              not (dest.kind == InFReg and lHome.kind == InFReg and lHome.f == dest.f)
