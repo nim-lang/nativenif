@@ -21,6 +21,7 @@ import machine_a64 as machine
 from machine_cortexm import nil
 import emit, mem, aggr, value, frame
 import runtime
+include compat2   # uncheckedBorrow
 from cortexm import nil
 from rv32 import nil
 
@@ -657,6 +658,11 @@ proc emitProcBody*(g: var CodeGen; info: ProcInfo; frameHasCall: bool) =
   # has lowered it — so there they are emitted with the prologue instead.
   if g.md.frameStyle != BlockFrame:
     g.emitStackParamLoads(info.decl)          # via fp; the arg registers are free now
+  # Planner-held global addresses, materialized once at body entry.
+  if g.plan.heldGlobals.len > 0:
+    for nm, r in uncheckedBorrow(g.plan.heldGlobals).pairs:
+      g.bindTemp(r, addrSlot())
+      g.emGlobalAddr(r, nm)
   g.retLabel2 = g.freshLabel()
   g.retLabelUsed2 = false
   var c = info.decl
@@ -673,6 +679,9 @@ proc emitProcBody*(g: var CodeGen; info: ProcInfo; frameHasCall: bool) =
           # Only the LAST statement inherits it — `listFlags` off the body's own flags,
           # not off a running one, or the first statement's `{}` sticks for the walk.
           g.genStmt(c, listFlags(bodyFlags, nx)); skip c
+  # Held bindings end with the body (prologue/epilogue are written raw).
+  if g.plan.heldGlobals.len > 0:
+    for r in uncheckedBorrow(g.plan.heldGlobals).values: g.unbindTemp(r)
   g.exitScope()
   if g.retLabelUsed2: g.emLab(g.retLabel2)
   if info.isEntry and g.entryExits:              # the entry EXITS (no epilogue)

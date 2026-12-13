@@ -21,7 +21,7 @@
 ## that identical part is what a divergence would hide in.
 
 import std / [tables, sets]
-import nifcore
+import nifcore, nifcdecl
 import lengaa                             # LocalFacts: the hidden-result contract
 import asmslots, machinedesc, planner, programs
 import layout                            # Layout: the `--layout:` board file
@@ -139,6 +139,7 @@ type
     globals*: Table[SymId, Cursor]           ## global var symbol → its decl cursor
     tvars*: Table[SymId, Cursor]             ## thread-local var symbol → its decl cursor (macOS TLV)
     tvarNames*: HashSet[SymId]               ## tvar symbols, for the per-proc analyser
+    scalarGlobals*: HashSet[SymId]           ## scalar gvar symbols, for the analyser's held counts
     freeTmp*: set[Reg]                       ## volatile temps free for scratch
     freeFTmp*: set[FReg]                     ## volatile SIMD/FP temps free for scratch
     retIsFloat*: bool                        ## current proc returns a float (in v0)
@@ -558,6 +559,12 @@ proc adoptProgram*(g: var CodeGen) =
   g.globals = g.prog.globals
   g.tvars = g.prog.tvars
   for nm in g.tvars.keys: g.tvarNames.incl nm
+  for nm, d in g.globals.pairs:
+    var t = d
+    t.into:
+      inc t; skip t
+      if slotOf(g.prog, t).cls != AMem: g.scalarGlobals.incl nm
+      while t.hasMore: skip t
 
 proc lengSym*(g: CodeGen; name: string): SymId {.inline.} =
   ## `programs.lengSym` on the emitter's own program — see there.

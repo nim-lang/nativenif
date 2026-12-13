@@ -142,6 +142,7 @@ type
                                       ## per local, so `locationOfSym` falls through to
                                       ## `symPos`/`locs` below and answers the same
                                       ## everywhere. The split-range allocator fills this.
+    heldGlobals*: Table[SymId, Reg]   ## scalar gvar → reserved callee-saved reg holding &g
     symPos*: Table[SymId, int]        ## local/param symbol → its def position. This IS the
                                       ## local→cursor-pos mapping: every local read resolves
                                       ## through `locs[symPos[name]]` (the emitter late-binds via
@@ -1631,6 +1632,7 @@ proc allocateProc*(buf: var TokenBuf; procDecl: Cursor; an: ProcAnalysis;
   let procEnd = cursorToPosition(buf, procEndCur)
   b.plan = Plan(locs: initLocSpan(procStart, procEnd - procStart),
                   aux: initTable[int, ExprAux](),
+                  heldGlobals: initTable[SymId, Reg](),
                   symPos: initTable[SymId, int]())
   b.plan.sealed = presealed
   b.plan.nrvoSym = nrvo.sym
@@ -1719,6 +1721,30 @@ proc allocateProc*(buf: var TokenBuf; procDecl: Cursor; an: ProcAnalysis;
     planStmt(b, n)                                # body
   b.closeScope()
   if b.borrowedF.len > 0: b.settleFloatBorrows(procDecl)
+  # Reserve leftover callee-saved regs for globals with weighted count ≥ 3
+  # (RISC only: x64 folds global accesses RIP-relative in one instruction).
+  if b.md.arch notin {X86, Avr}:
+    rebuildHomes(b.plan)                        # planned homes stay off-limits, freed or not
+    var cands: seq[tuple[cnt: int; nm: SymId]] = @[]
+    for nm, cnt in b.an.heldCounts.pairs:
+      if cnt >= 3: cands.add (cnt, nm)
+    while cands.len > 0:
+      var r = NoReg
+      for cand in b.md.intCalleeSaved:
+        if cand in b.freeCallee and cand notin b.plan.homeRegs and
+           cand notin b.plan.sealed:
+          r = cand; break
+      if r == NoReg: break
+      var best = 0
+      for i in 1 ..< cands.len:
+        if cands[i].cnt > cands[best].cnt or
+           (cands[i].cnt == cands[best].cnt and int(cands[i].nm) < int(cands[best].nm)):
+          best = i
+      let nm = cands[best].nm
+      cands.delete(best)
+      b.freeCallee.excl r
+      b.plan.usedCallee.incl r
+      b.plan.heldGlobals[nm] = r
   result = ensureMove b.plan
 
 # ── lookup API (used by codegen) ────────────────────────────────────────────

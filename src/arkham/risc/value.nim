@@ -205,7 +205,15 @@ proc place*(g: var CodeGen; src: Location; dest: Reg) =
     # arkham stored it or a callee holding `ptr int8` wrote the one byte.
     g.emScalarLoad(dest, src.name)
   of Glob:
-    if g.globalIsGvarSlot(src.name):
+    let hr = g.plan.heldGlobals.getOrDefault(src.name, NoReg)
+    if hr != NoReg:
+      # Planner-held address: one load through the reserved register.
+      var pt = g.prog.ptrTypeOf(g.globalDeclType(src.name))
+      g.ab.tree MovA64:
+        g.emReg dest
+        g.ab.tree MemX:
+          g.ab.tree CastX: (g.genTypeBody(pt); g.emReg hr)
+    elif g.globalIsGvarSlot(src.name):
       # Fold the page offset into the load: `adrp x17, g@PAGE ; ldr dest, [x17, g@PAGEOFF]`
       # (one `add` fewer than the address-then-deref below). nifasm sizes it from the
       # gvar's own scalar type.
@@ -258,8 +266,12 @@ proc placeF(g: var CodeGen; src: Location; dest: FReg; bits: int) =
   of InFReg: g.fmovF(dest, src.f, bits)
   of NamedStack: g.emFloatScalarLoad(dest, src.name, bits)
   of Glob:
-    let b = g.takeBridge(); g.emAdr(b, g.prog.gvarRefName(src.name))
-    g.emFLoad(dest, b, bits); g.dropBridge b
+    let hr = g.plan.heldGlobals.getOrDefault(src.name, NoReg)
+    if hr != NoReg:
+      g.emFLoad(dest, hr, bits)
+    else:
+      let b = g.takeBridge(); g.emAdr(b, g.prog.gvarRefName(src.name))
+      g.emFLoad(dest, b, bits); g.dropBridge b
   of Mem:
     g.prematLval(src.cur)
     g.ab.tree FldrA64: (g.emFReg(dest, bits); g.ab.tree MemX: g.emLvalAddr(src.cur))
@@ -272,7 +284,14 @@ proc storeReg*(g: var CodeGen; dst: Location; src: Reg) =
   of InReg: g.movReg(dst.r, src)
   of NamedStack: g.emScalarStore(dst.name, src)
   of Glob:
-    if g.globalIsGvarSlot(dst.name):
+    let hr = g.plan.heldGlobals.getOrDefault(dst.name, NoReg)
+    if hr != NoReg:
+      var pt = g.prog.ptrTypeOf(g.globalDeclType(dst.name))
+      g.ab.tree MovA64:
+        g.ab.tree MemX:
+          g.ab.tree CastX: (g.genTypeBody(pt); g.emReg hr)
+        g.emReg src
+    elif g.globalIsGvarSlot(dst.name):
       # Fold: `adrp x17, g@PAGE ; str src, [x17, g@PAGEOFF]` — no bridge, no address `add`.
       g.ab.tree GstoreA64: (g.emReg src; g.ab.sym g.prog.gvarRefName(dst.name))
     else:
