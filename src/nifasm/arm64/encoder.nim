@@ -244,6 +244,17 @@ proc emitSubImm*(dest: var Bytes; rd, rn: Register; imm: uint16; w = false) =
   dest.addUint32(instr)
 
 # MUL instruction
+proc emitMadd*(dest: var Bytes; rd, ra, rn, rm: Register; sub, w = false) =
+  ## Emit MADD/MSUB Rd, Rn, Rm, Ra (Wd form when `w`).
+  var instr = 0x9B000000'u32 or
+              (encodeReg(rm) shl 16) or
+              (encodeReg(ra) shl 10) or
+              (encodeReg(rn) shl 5) or
+              encodeReg(rd)
+  if sub: instr = instr or 0x00008000'u32
+  if w: instr = instr and not SfBit
+  dest.addUint32(instr)
+
 proc emitMul*(dest: var Bytes; rd, rn, rm: Register; w = false) =
   ## Emit MUL instruction: MUL rd, rn, rm (alias for MADD rd, rn, rm, XZR)  (Wd form when `w`)
   # MADD Xd, Xn, Xm, XZR: 1001 1011 000m mmmm 0111 11nn nnnd dddd

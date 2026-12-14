@@ -1099,6 +1099,17 @@ proc genInstA64(n: var Cursor; ctx: var GenContext) =
     if rm.kind != okReg: error("mul3 second source must be a register", n)
     arm64.emitMul(ctx.buf.data, rd, rn, rm.reg)
 
+  of MaddA64, MsubA64, MaddwA64, MsubwA64:
+    # (madd D A B) fused, destructive: D = D + A * B (msub: D = D - A * B).
+    inc n
+    let w = instTag in {MaddwA64, MsubwA64}
+    let (rd, rn, rm, dstT) = parse3OperandsA64(n, ctx, "madd")
+    checkIntegerType(dstT, "madd", start)
+    checkIntegerType(rm.typ, "madd", start)
+    if rm.kind != okReg: error("madd second source must be a register", n)
+    arm64.emitMadd(ctx.buf.data, rd, rd, rn, rm.reg,
+                   instTag in {MsubA64, MsubwA64}, w)
+
   of And3A64:
     inc n
     let (rd, rn, rm, dstT) = parse3OperandsA64(n, ctx, "and3")
