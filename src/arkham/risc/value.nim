@@ -2374,6 +2374,17 @@ proc placeCmpOperand(g: var CodeGen; loc: Location; opC: Cursor; bridge: Reg) =
   if loc.kind == Imm: g.placeImmTyped(bridge, loc, g.getType(opC))
   else: g.place(loc, bridge)
 
+proc mulOperands(mulC: Cursor): (Cursor, Cursor) =
+  ## The two operands of a `(mul T A B)` node.
+  var a, b: Cursor
+  var mc = mulC
+  mc.into:
+    skip mc
+    a = mc; skip mc
+    b = mc
+    while mc.hasMore: skip mc
+  (a, b)
+
 proc isMaddLeaf(g: var CodeGen; c: Cursor): bool =
   g.isFoldableLeaf(c) or g.isFoldableMemLeaf(c) or
     (c.kind == Symbol and g.lookupSym(c.symId).cat == scGlobal)
@@ -2391,13 +2402,7 @@ proc tryEmitMadd(g: var CodeGen; lhsC, rhsC: Cursor; ek: LengExpr;
   if g.md.arch in {Arm64, ThumbM} and (g.md.arch == Arm64 or resSize <= 4) and
      ek in {AddC, SubC} and (mulRhs or (mulLhs and ek == AddC)):
     let (mulC, otherC) = if mulLhs: (lhsC, rhsC) else: (rhsC, lhsC)
-    var maC, mbC: Cursor
-    var mc = mulC
-    mc.into:
-      skip mc
-      maC = mc; skip mc
-      mbC = mc
-      while mc.hasMore: skip mc
+    let (maC, mbC) = mulOperands(mulC)
     # maC is evaluated first; mbC and otherC must be leaves so tA/tB
     # survive their evaluation (a call would clobber the volatile temps).
     if g.isMaddLeaf(mbC) and g.isMaddLeaf(otherC):
@@ -2668,6 +2673,11 @@ proc emitMod(g: var CodeGen; c: Cursor; dest: var Location) =
     g.storeReg(res, resStaging)
     g.dropBridge resStaging
   dest = res
+proc fmaLeaf(g: var CodeGen; c: Cursor): bool =
+  ## A float operand safe to evaluate while tA/tB are live: a literal, or a
+  ## value already in a register or slot (no call can clobber them).
+  c.kind == FloatLit or g.foldableFloatLeaf(c)
+
 proc tryEmitFma(g: var CodeGen; lhsC, rhsC: Cursor; ek: LengExpr;
                 fslot: AsmSlot; dest: var Location): bool =
   ## Fused multiply-add: `a*b + c`, `a*b - c`, `c - a*b` in one rounding
@@ -2682,16 +2692,10 @@ proc tryEmitFma(g: var CodeGen; lhsC, rhsC: Cursor; ek: LengExpr;
       if ek == AddC: FmaddA64
       elif mulLhs: FnmsubA64          # a*b - c
       else: FmsubA64                 # c - a*b
-    var maC, mbC: Cursor
-    var mc = mulC
-    mc.into:
-      skip mc
-      maC = mc; skip mc
-      mbC = mc
-      while mc.hasMore: skip mc
-    # Leaf operands only: tA value must survive mbC's evaluation, which a
-    # call inside it would clobber (volatile temps do not survive calls).
-    if g.foldableFloatLeaf(maC) and g.foldableFloatLeaf(mbC):
+    let (maC, mbC) = mulOperands(mulC)
+    # maC is evaluated first; mbC and the addend must be leaves so tA/tB
+    # survive their evaluation (a call would clobber the volatile temps).
+    if g.fmaLeaf(mbC) and g.fmaLeaf(otherC):
       if dest.kind != InFReg: dest = g.takeFTmp(fslot)
       if dest.kind == InFReg:
         let fb = if fslot.size == 4: 32 else: 64
@@ -2700,12 +2704,12 @@ proc tryEmitFma(g: var CodeGen; lhsC, rhsC: Cursor; ek: LengExpr;
         if tA.kind == InFReg and tB.kind == InFReg:
           var dD = dest
           dD.typ = fslot
-          g.emitFValue(otherC, dD)
-          if dest.isTemp and not g.rb.isBoundFTmp(dest.f): g.bindFTmp(dest.f, fb)
           g.emitFValue(maC, tA)
           if tA.isTemp and not g.rb.isBoundFTmp(tA.f): g.bindFTmp(tA.f, fb)
           g.emitFValue(mbC, tB)
           if tB.isTemp and not g.rb.isBoundFTmp(tB.f): g.bindFTmp(tB.f, fb)
+          g.emitFValue(otherC, dD)
+          if dest.isTemp and not g.rb.isBoundFTmp(dest.f): g.bindFTmp(dest.f, fb)
           g.ab.tree tag:
             g.emFReg(dest.f, fb)
             g.emFReg(tA.f, fb)
