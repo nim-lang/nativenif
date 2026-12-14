@@ -16,7 +16,7 @@ import std / [assertions, tables, envvars]
 import nifcore, nifcdecl
 import "../core" / [asmslots, machinedesc, planner, programs, asmbuf,
                     context, diag, typeutil, constdata, exprpred,
-                    mirrors, select]
+                    mirrors, select, casejmp]
 import machine_a64 as machine
 from machine_cortexm import nil
 import emit, mem, aggr, value, frame
@@ -141,6 +141,8 @@ proc armFlags(flags: set[StmtFlag]; rest: Cursor): set[StmtFlag] =
 
 let rotateDisabled = existsEnv("ARKHAM_NO_ROTATE")
   ## Bisection switch: every `(continue X)` leaves through a forward exit again.
+
+proc tryEmitCaseJmp(g: var CodeGen; c: Cursor; flags: set[StmtFlag]): bool
 
 proc genStmt*(g: var CodeGen; c: Cursor; flags: set[StmtFlag] = {}) =
   if c.kind == DotToken: return
@@ -426,6 +428,7 @@ proc genStmt*(g: var CodeGen; c: Cursor; flags: set[StmtFlag] = {}) =
             g.emBr(BA64, g.retLabel2); g.retLabelUsed2 = true
       while cc.hasMore: skip cc
   of CaseS:
+    if g.tryEmitCaseJmp(c, flags): return
     let lEnd = g.freshLabel()
     var cc = c
     cc.into:
@@ -612,6 +615,134 @@ proc genStmt*(g: var CodeGen; c: Cursor; flags: set[StmtFlag] = {}) =
         g.ovfBridges.add rD
       while cc.hasMore: skip cc
   else: raiseAssert "arkham a64n: genStmt " & $c.stmtKind
+
+const CaseJmpMinBranches = 5
+  ## Below this the compare chain is at most 4 links, cheaper than the
+  ## dispatch preamble (rebase+cmp+branch, then adr+movz+madd+br on A64,
+  ## tbh on Thumb, la+li+mul+add+jalr on RV32).
+
+proc emitDenseSelector(g: var CodeGen; c: Cursor; shape: CaseJmpShape;
+                       idx: Reg; lElse: SymId) =
+  ## Emits the dense-case selector, copies it into `idx` (the dispatch destroys
+  ## the index) and rebases/bounds-checks it with one unsigned compare,
+  ## branching to `lElse` on a miss. Working on the copy means a live local's
+  ## home is never destroyed.
+  var cc = c
+  cc.into:
+    let selC = cc
+    var selLoc = needsReg(g.valueSlot(selC))
+    g.emitValue(cc, selLoc); skip cc
+    while cc.hasMore: skip cc
+    var selBridge = NoReg
+    var selReg: Reg
+    if selLoc.kind == InReg:
+      selReg = selLoc.r
+    else:
+      selBridge = g.takeBridge(selLoc.typ)
+      g.place(selLoc, selBridge)
+      selReg = selBridge
+    g.movReg(idx, selReg)
+    if selBridge != NoReg: g.dropBridge selBridge
+    elif selLoc.isTemp: g.unbindTemp(selReg)
+    if shape.lo != 0: g.binImm(SubA64, idx, shape.lo)
+    # One UNSIGNED compare catches both sides: sel < lo wraps to a huge value.
+    g.cmpImm(idx, shape.hi - shape.lo)
+    g.emBr(BhiA64, lElse)
+
+proc tryEmitCaseJmpSlots[T: enum, U: enum](g: var CodeGen; c: Cursor;
+    shape: CaseJmpShape; flags: set[StmtFlag]; caseTag: T; stmtsTag: U): bool =
+  ## Slot-based dense-case dispatch (A64, RV32): the branch bodies become
+  ## uniform NOP-padded slots and the dispatch is arithmetic over `idx`.
+  result = false
+  # idx/base are picked before anything is emitted, so a dry pool falls back
+  # cleanly; the selector cannot call (the caller checks), so they stay valid.
+  let idxL = g.takeTmp(ScalarSlot)
+  let baseL = g.takeTmp(addrSlot())
+  if idxL.kind == InReg and baseL.kind == InReg:
+    if idxL.isTemp: g.bindTemp(idxL.r, idxL.typ)
+    if baseL.isTemp: g.bindTemp(baseL.r, baseL.typ)
+    let lEnd = g.freshLabel()
+    let lElse = if shape.hasElse: g.freshLabel() else: lEnd
+    g.emitDenseSelector(c, shape, idxL.r, lElse)
+    var released = false
+    g.ab.tree caseTag:
+      g.emReg idxL.r
+      g.emReg baseL.r
+      for (_, body) in shape.vals:
+        g.ab.tree stmtsTag:
+          if not released:
+            # idx/base are dead once the indirect jump ran: release them as
+            # slot 0's first (zero-byte) statements so the bodies can reuse
+            # them.
+            g.freeVal baseL
+            g.freeVal idxL
+            released = true
+          g.genStmt(body, flags * {TailPos})
+          if not (TailPos in flags and g.emReturnHere()): g.emBr(BA64, lEnd)
+    if shape.hasElse:
+      g.emLab(lElse)
+      var e = shape.elseAt
+      e.into:
+        while e.hasMore:
+          var ne = e; skip ne
+          g.genStmt(e, armFlags(flags, ne)); skip e
+    g.emLab(lEnd)
+    result = true
+  else:
+    g.freeVal idxL
+    g.freeVal baseL
+
+proc tryEmitCaseJmpM(g: var CodeGen; c: Cursor; shape: CaseJmpShape;
+                     flags: set[StmtFlag]): bool =
+  ## Thumb dense-case dispatch: `tbh` over the halfword offset table.
+  result = false
+  # idx is picked before anything is emitted, so a dry pool falls back cleanly;
+  # the selector cannot call (the caller checks), so it stays valid across the
+  # selector's emission.
+  let idxL = g.takeTmp(ScalarSlot)
+  if idxL.kind == InReg:
+    if idxL.isTemp: g.bindTemp(idxL.r, idxL.typ)
+    let lEnd = g.freshLabel()
+    let lElse = if shape.hasElse: g.freshLabel() else: lEnd
+    g.emitDenseSelector(c, shape, idxL.r, lElse)
+    var released = false
+    g.ab.tree CasejmpM:
+      g.emReg idxL.r
+      for (_, body) in shape.vals:
+        g.ab.tree StmtsM:
+          if not released:
+            # idx is dead once the TBH ran: release it as slot 0's first
+            # (zero-byte) statement so the bodies can reuse it.
+            g.freeVal idxL
+            released = true
+          g.genStmt(body, flags * {TailPos})
+          if not (TailPos in flags and g.emReturnHere()): g.emBr(BA64, lEnd)
+    if shape.hasElse:
+      g.emLab(lElse)
+      var e = shape.elseAt
+      e.into:
+        while e.hasMore:
+          var ne = e; skip ne
+          g.genStmt(e, armFlags(flags, ne)); skip e
+    g.emLab(lEnd)
+    result = true
+  else:
+    g.freeVal idxL
+
+proc tryEmitCaseJmp(g: var CodeGen; c: Cursor; flags: set[StmtFlag]): bool =
+  ## Lower a DENSE `case` as a computed goto (`(casejmp …)`, see nifasm): the
+  ## dispatch is arithmetic over the branch bodies, not a compare chain. A
+  ## non-match falls to else / the end.
+  result = false
+  var shape = default(CaseJmpShape)
+  if matchCaseJmp(c, CaseJmpMinBranches, shape) and
+     not subtreeHasCall(sub(c), g.prog.memIntrinsics):
+    case g.md.arch
+    of Arm64: result = g.tryEmitCaseJmpSlots(c, shape, flags, CasejmpA64, StmtsA64)
+    of ThumbM: result = g.tryEmitCaseJmpM(c, shape, flags)
+    of Rv32: result = g.tryEmitCaseJmpSlots(c, shape, flags, CasejmpRv, StmtsRv)
+    else: discard
+
 
 proc recordVarType*(g: var CodeGen; c: Cursor) =
   var cc = c
