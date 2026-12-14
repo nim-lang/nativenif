@@ -2673,6 +2673,7 @@ proc emitMod(g: var CodeGen; c: Cursor; dest: var Location) =
     g.storeReg(res, resStaging)
     g.dropBridge resStaging
   dest = res
+
 proc fmaLeaf(g: var CodeGen; c: Cursor): bool =
   ## A float operand safe to evaluate while tA/tB are live: a literal, or a
   ## value already in a register or slot (no call can clobber them).
