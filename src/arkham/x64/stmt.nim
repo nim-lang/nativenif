@@ -214,7 +214,7 @@ proc tryEmitCaseJmp(g: var CodeGen; c: Cursor): bool =
   ## load. A non-match (sel < lo or > hi, one unsigned compare after the
   ## rebase) falls to else / the end. Returns false when the shape doesn't
   ## fit; the caller then uses the compare-chain lowering.
-  var shape = default(CaseJmpShape)
+  var shape = CaseJmpShape()
   if not matchCaseJmp(c, CaseJmpMinBranches, shape): return false
   let lo = shape.lo
   let hi = shape.hi

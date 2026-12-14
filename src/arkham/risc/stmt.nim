@@ -734,7 +734,7 @@ proc tryEmitCaseJmp(g: var CodeGen; c: Cursor; flags: set[StmtFlag]): bool =
   ## dispatch is arithmetic over the branch bodies, not a compare chain. A
   ## non-match falls to else / the end.
   result = false
-  var shape = default(CaseJmpShape)
+  var shape = CaseJmpShape()
   if matchCaseJmp(c, CaseJmpMinBranches, shape) and
      not subtreeHasCall(sub(c), g.prog.memIntrinsics):
     case g.md.arch
