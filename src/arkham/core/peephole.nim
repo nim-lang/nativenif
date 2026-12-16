@@ -35,8 +35,9 @@
 ## is still read from. `procLimit` is what confines the answer; see it for what
 ## that miscompiled.
 
-import std / [tables, assertions]
+import std / [tables, assertions, strutils]
 import nifcore
+import "../../nifasm/core" / tags
 
 when defined(arkhamPeepDbg):
   import std / syncio
@@ -123,11 +124,109 @@ proc movFromSym(buf: var TokenBuf; c: Cursor; src: SymId; destNode: var Cursor):
   skip b
   result = not b.hasMore
 
+proc matchArithCarry(buf: TokenBuf; c: Cursor; dst: var Cursor; rhs: var Cursor;
+                     isSub: var bool): bool =
+  ## Is `c` the destructive `(add d K)` / `(sub d K)`? `dst` is left at `d`.
+  if c.kind != TagLit: return false
+  let nm = buf.tags.tagName(c.cursorTagId)
+  if nm != "add" and nm != "sub": return false
+  var b = sub(c)
+  if not b.hasMore or b.kind != Symbol: return false
+  dst = b
+  skip b
+  if not b.hasMore: return false
+  rhs = b
+  skip b
+  isSub = nm == "sub"
+  result = not b.hasMore
+
+proc cmpZero(buf: TokenBuf; c: Cursor; d: SymId): bool =
+  ## Is `c` `(cmp d 0)`?
+  if c.kind != TagLit or buf.tags.tagName(c.cursorTagId) != "cmp": return false
+  var b = sub(c)
+  if not b.hasMore or b.kind != Symbol or b.symId != d: return false
+  skip b
+  if not b.hasMore or b.kind != IntLit or b.intVal != 0: return false
+  skip b
+  not b.hasMore
+
+proc zBranch(buf: TokenBuf; c: Cursor): bool =
+  ## A branch on the zero flag. `adds`/`subs` set Z exactly like the `cmp 0`
+  ## they replace; the other conditions also read C/V/N, which differ.
+  c.kind == TagLit and buf.tags.tagName(c.cursorTagId) in ["beq", "bne"]
+
+proc readsFlags(buf: TokenBuf; c: Cursor): bool =
+  ## Anything reading the condition flags: a conditional branch or a
+  ## condition-select/set/inc/inv/neg.
+  if c.kind != TagLit: return false
+  let nm = buf.tags.tagName(c.cursorTagId)
+  (nm.len > 1 and nm[0] == 'b' and nm notin ["bl", "br", "bx", "blx", "bkpt"]) or
+    nm.startsWith("cs")
+
 proc trList(buf: var TokenBuf; c: var Cursor; dest: var TokenBuf; occs: Occs;
-            limit: int; folded: var int)
+            limit: int; folded: var int; immAnyDest, fuseFlags: bool)
 
 proc trNode(buf: var TokenBuf; c: var Cursor; dest: var TokenBuf; occs: Occs;
-            limit: int; folded: var int) =
+            limit: int; folded: var int; immAnyDest, fuseFlags: bool)
+
+proc trLoopFuse(buf: var TokenBuf; c: var Cursor; dest: var TokenBuf;
+                occs: Occs; limit: int; folded: var int; immAnyDest: bool): bool =
+  ## `(loop (stmts … (add|sub d d K) (cmp d 0)) (b<z>))` -- the rotated loop,
+  ## whose back-edge branch reads the compare's flags. Rewriting the arithmetic
+  ## to `adds3`/`subs3` and dropping the compare is exact for Z-based branches:
+  ## both set Z from the same result word.
+  if c.kind != TagLit or buf.tags.tagName(c.cursorTagId) != "loop": return false
+  var body = c
+  var branch = c
+  var nkid = 0
+  var it = c
+  it.loopInto:
+    if nkid == 0: body = it
+    elif nkid == 1: branch = it
+    inc nkid
+    skip it
+  if nkid != 2 or body.kind != TagLit or buf.tags.tagName(body.cursorTagId) != "stmts":
+    return false
+  if not zBranch(buf, branch): return false
+  var prev = body
+  var last = body
+  var cnt = 0
+  var bw = body
+  bw.loopInto:
+    prev = last
+    last = bw
+    inc cnt
+    skip bw
+  if cnt < 2: return false
+  var d = c
+  var k = c
+  var isSub = false
+  if not matchArithCarry(buf, prev, d, k, isSub): return false
+  if not cmpZero(buf, last, d.symId): return false
+  dest.openTag c.cursorTagId
+  dest.openTag body.cursorTagId
+  var rem = cnt - 2
+  var emitBody = body
+  emitBody.into:
+    while rem > 0:
+      trList(buf, emitBody, dest, occs, limit, folded, immAnyDest, true)
+      dec rem
+    while emitBody.hasMore: skip emitBody
+  dest.openTag(TagId(ord(if isSub: Subs3TagId else: Adds3TagId)))
+  dest.addSubtree d
+  dest.addSubtree d
+  dest.addSubtree k
+  dest.closeTag()
+  dest.closeTag()                            # the body stmts
+  trNode(buf, branch, dest, occs, limit, folded, immAnyDest, true)
+  dest.closeTag()                            # the loop
+  skip c                                     # the whole loop is consumed
+  inc folded
+  result = true
+
+proc trNode(buf: var TokenBuf; c: var Cursor; dest: var TokenBuf; occs: Occs;
+            limit: int; folded: var int; immAnyDest, fuseFlags: bool) =
+  if fuseFlags and trLoopFuse(buf, c, dest, occs, limit, folded, immAnyDest): return
   if c.kind == TagLit:
     # A `(proc …)` head is where the scratch-name counter restarts, so it is
     # also where the liveness question has to stop looking: everything inside
@@ -138,18 +237,18 @@ proc trNode(buf: var TokenBuf; c: var Cursor; dest: var TokenBuf; occs: Occs;
       else: limit
     dest.openTag c.cursorTagId
     c.loopInto:
-      trList(buf, c, dest, occs, inner, folded)
+      trList(buf, c, dest, occs, inner, folded, immAnyDest, fuseFlags)
     dest.closeTag()
   else:
     dest.addSubtree c
     inc c
 
 proc trList(buf: var TokenBuf; c: var Cursor; dest: var TokenBuf; occs: Occs;
-            limit: int; folded: var int) =
-  ## One step of a sibling walk, with the one-node lookahead the rules need.
+            limit: int; folded: var int; immAnyDest, fuseFlags: bool) =
+  ## One step of a sibling walk, with the lookahead the rules need.
   var dst = SymId(0)
   var immNode = c
-  if movImmDest(buf, c, dst, immNode):
+  if immAnyDest and movImmDest(buf, c, dst, immNode):
     when defined(arkhamPeepDbg): inc dbgCand
     var la = c
     skip la
@@ -172,9 +271,34 @@ proc trList(buf: var TokenBuf; c: var Cursor; dest: var TokenBuf; occs: Occs;
       skip c                 # the materializing mov
       skip c                 # the consumer
       return
-  trNode(buf, c, dest, occs, limit, folded)
+  if fuseFlags:
+    var d = c
+    var k = c
+    var isSub = false
+    if matchArithCarry(buf, c, d, k, isSub):
+      var after = c
+      skip after                              # past the arithmetic
+      if after.hasMore and cmpZero(buf, after, d.symId):
+        skip after                            # past the compare
+        if after.hasMore and zBranch(buf, after):
+          var nxt = after
+          skip nxt                            # past the branch
+          # The flags this branch leaves behind are the arithmetic's, not the
+          # compare's: a following flag reader would see different C/V.
+          if not (nxt.hasMore and readsFlags(buf, nxt)):
+            dest.openTag(TagId(ord(if isSub: Subs3TagId else: Adds3TagId)))
+            dest.addSubtree d
+            dest.addSubtree d
+            dest.addSubtree k
+            dest.closeTag()
+            inc folded
+            skip c                            # the arithmetic
+            skip c                            # the compare
+            trNode(buf, c, dest, occs, limit, folded, immAnyDest, fuseFlags)
+            return
+  trNode(buf, c, dest, occs, limit, folded, immAnyDest, fuseFlags)
 
-proc peephole*(buf: var TokenBuf; immAnyDest: bool): int =
+proc peephole*(buf: var TokenBuf; immAnyDest, fuseFlags: bool): int =
   ## Rewrite `buf` in place; returns the number of instructions removed.
   ##
   ## `immAnyDest` states that the target can carry an immediate into ANY `mov`
@@ -184,7 +308,6 @@ proc peephole*(buf: var TokenBuf; immAnyDest: bool): int =
   ## Since a bare-symbol destination is a stack slot or a register home depending
   ## on a `(var …)` far above, the two cannot be told apart HERE; the target
   ## answers for both.
-  if not immAnyDest: return 0
   var occs = initTable[SymId, seq[Occ]]()
   block:
     var c = beginRead(buf)
@@ -196,7 +319,7 @@ proc peephole*(buf: var TokenBuf; immAnyDest: bool): int =
   block:
     var c = beginRead(buf)
     while c.hasMore:
-      trList(buf, c, res, occs, buf.len, result)
+      trList(buf, c, res, occs, buf.len, result, immAnyDest, fuseFlags)
     endRead c
   buf = ensureMove res
   when defined(arkhamPeepDbg):
