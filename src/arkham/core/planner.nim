@@ -459,8 +459,10 @@ proc getSym(b: var Builder; name: SymId; slot: AsmSlot; props: VarProps): Locati
     if f != NoFReg:
       b.plan.usedCalleeF.incl f
       return fregLoc(f, slot)
-    if slot.size == 16 and AllRegs in props:
-      # A 128-bit VECTOR local — the loop vectorizer's `(f 128)` values. The
+    if slot.size in [16, 32] and AllRegs in props:
+      # A 128-bit VECTOR local — the loop vectorizer's `(f 128)` values, or
+      # their 256-bit `(f 256)` twins under `--cpu:x86v3` (a ymm register is
+      # an xmm register's full width: the same pool, the same rule). The
       # rule above would spill every one of them on x86-64, where the
       # callee-saved float pool is empty, and a spilled vector value has no
       # lowering at all: the SSE rows address registers, not memory. `AllRegs`
