@@ -2470,13 +2470,21 @@ proc tryEmitMulConst(g: var CodeGen; lhsC, rhsC: Cursor; ek: LengExpr;
     if n <= 3:                                        # the mem shift is 0..3
       if dest.kind != InReg: dest = g.takeTmp(g.exprSlot(xC))
       if dest.kind == InReg:
-        g.emitValue(xC, dest)
+        # The shifted add takes base and index from `src` and writes `dest`,
+        # so a source already in a register needs no copy through `dest`.
+        var srcR = NoReg
+        if xC.kind == Symbol:
+          let home = g.plan.locationOfSym(xC.symId, cursorToPosition(g.buf[], xC))
+          if home.kind == InReg and g.emRegOk(home.r): srcR = home.r
+        if srcR == NoReg:
+          g.emitValue(xC, dest)
+          srcR = dest.r
         if dest.isTemp and not g.rb.isBoundTemp(dest.r): g.bindTemp(dest.r, dest.typ)
         g.ab.tree LeaA64:
           g.emReg dest.r
           g.ab.tree MemX:
-            g.emReg dest.r
-            g.emReg dest.r
+            g.emReg srcR
+            g.emReg srcR
             g.ab.intLit n
         g.normalizeBinWidth(resTypeC, dest.r, AddA64)
         result = true
