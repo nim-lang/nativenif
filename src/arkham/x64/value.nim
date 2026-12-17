@@ -4902,39 +4902,6 @@ when declared(FldrqOp):
     g.emitValue(p, pd)
     result = pd.r
 
-  proc vecHsum128(g: var CodeGen; c: Cursor; dest: FReg; srcF: FReg; bits: int) =
-    ## Horizontal add of the 128-bit value in `srcF` into the scalar `dest`.
-    ## f64: dest = [v.hi, v.hi]; dest.lo += v.lo.
-    ## f32: fold [a b c d] -> [a+c b+d ..] -> (a+c)+(b+d), which needs one
-    ## scratch for the final lane-1 pick.
-    if bits == 64:
-      g.vecMove(dest, srcF)
-      # `shufps X, X, 0xEE` selects 32-bit lanes 2,3,2,3 — i.e. it duplicates
-      # the HIGH 8 bytes down into the low half, which is `punpckhqdq X, X`
-      # bit for bit. Spelled with `shufps` so the lowering needs one packed
-      # shuffle mnemonic rather than two; `punpckhqdq` would buy nothing.
-      g.vecShuf(dest, 0xEE)
-      g.ab.tree AddsdX64:
-        g.emFReg dest
-        g.emFReg srcF
-    else:
-      g.vecMove(dest, srcF)
-      g.vecShuf(dest, 0xEE)                      # [c d c d]
-      g.ab.tree AddpsX64:
-        g.emFReg dest
-        g.emFReg srcF                            # [a+c b+d ..]
-      var tmp = g.takeFTmp(Vec128Slot)
-      if tmp.kind == NamedStack:
-        lengError c, "out of SIMD registers for a vaddv result"
-      if tmp.isTemp and not g.rb.isBoundFTmp(tmp.f): g.bindFTmp(tmp.f)
-      g.vecMove(tmp.f, dest)
-      g.vecShuf(tmp.f, 0x55)                     # lane 1 -> lane 0
-      g.ab.tree AddssX64:
-        g.emFReg dest
-        g.emFReg tmp.f
-      if tmp.isTemp: g.unbindFTmp(tmp.f)
-      g.freeVal(tmp)
-
   proc emitVecInstr(g: var CodeGen; c: Cursor; op: IntrinsicOp;
                     argCurs: seq[Cursor]; dest: var Location) =
     case op
