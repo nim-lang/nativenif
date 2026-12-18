@@ -18,6 +18,8 @@ import std / [assertions]
 import nifcore, nifcdecl
 import asmslots, programs
 import asmbuf, context
+from typenav import lookupSym, SymCat
+from typeutil import typeCtx
 import diag
 
 
@@ -334,6 +336,23 @@ proc constToBytes*(p: var Program; typ, val: Cursor; buf: var string;
   else:
     raiseAssert "arkham const: unsupported const type " & $rt.typeKind
 
+proc constSymValue(g: var CodeGen; c: Cursor): Cursor =
+  ## If `c` is a bare symbol (under conv/par peels, but NOT under an address-of)
+  ## naming a module-level `const` that carries a value, that value; else the
+  ## default cursor.
+  result = default(Cursor)
+  var v = c
+  while v.kind == TagLit and v.exprKind in {SufC, ParC, ConvC}:
+    if v.exprKind == ConvC: (inc v; skip v)
+    else: inc v
+  if v.kind != Symbol: return
+  let si = g.typeCtx.lookupSym(v.symId)
+  if si.cat != scGlobal: return
+  var d = si.decl
+  if d.kind != TagLit or d.stmtKind != ConstS: return
+  inc d; skip d; skip d; skip d                    # const: tag, name, pragmas, type
+  if d.hasMore and d.kind != DotToken: result = d
+
 proc genGlobalInitValue*(g: var CodeGen; name: SymId; typ, val: Cursor; hasValue: bool) =
   ## Emit a gvar's initial VALUE into the open `(gvar :name <type> …)` as STATIC
   ## data: nifasm prefills the (writable) slot from the on-disk image, so the value
@@ -350,6 +369,16 @@ proc genGlobalInitValue*(g: var CodeGen; name: SymId; typ, val: Cursor; hasValue
   ## module's init proc (`lengcgen`'s `trToplevel`), so it reaches arkham as an
   ## ordinary statement and never as a gvar value. Say so rather than guess.
   if not hasValue: return
+  # A bare `const` symbol as the value of a non-pointer global (`var K = K0`, K0 an
+  # array or object const) means the const's CONTENTS, not its address: lay out the
+  # const's own value instead. Only a pointer/proc-typed global takes a symbol's
+  # address (`var gExitFlush = nimNoopFlush`, see `constAddrSym`).
+  let rt = resolveType(g.prog, typ)
+  if rt.kind == TagLit and rt.typeKind notin {LengType.PtrT, LengType.AptrT, LengType.ProctypeT}:
+    let cv = constSymValue(g, val)
+    if cv != default(Cursor):
+      genGlobalInitValue(g, name, typ, cv, true)
+      return
   if (let z = peelAggrConv(val); z.kind == TagLit and z.exprKind in {AconstrC, OconstrC} and isZeroConst(z)):
     return                                   # all zero (an empty aconstr): stays `.bss`
   if isConstScalarInit(val):

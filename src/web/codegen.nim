@@ -705,6 +705,15 @@ proc staticInit(g: var WebGen; decl: Cursor; typ, initv: var Cursor;
       hasInit = true
     while d.hasMore: skip d
   if not hasInit: return
+  if initv.kind == Symbol and not isPtrType(g, typ):
+    # A bare `const` symbol initializing a non-pointer global (`var K = K0`, K0 an
+    # array or object const) means the const's CONTENTS: hexer leaves it as a static
+    # init, so no `ini` chain assignment will copy it. Lay out the const's value.
+    let si = lookupSym(typeCtx(g), initv.symId)
+    if si.cat == scGlobal and si.decl.kind == TagLit and si.decl.stmtKind == ConstS:
+      var cv = si.decl
+      inc cv; skip cv; skip cv; skip cv        # const: tag, name, pragmas, type
+      if cv.hasMore and cv.kind != DotToken: initv = cv
   if initv.kind == TagLit and initv.exprKind in {FalseC, NilC}: return
   if initv.kind == Symbol:
     let ic = lookupSym(typeCtx(g), initv.symId).cat
